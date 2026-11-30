@@ -1,28 +1,3 @@
-"""Stage 2: model-guided refinement of the Stage 1 candidates, at a fixed candidate budget per search, locked.
-
-Locked design (data/cohorts.py): a search fits and selects only on a TCGA training cohort; its program is frozen and
-applied unchanged to data the search never saw.
-
-  TCGA task      five searches, one per held-out fold k, each on the other four folds with the task's Stage 2
-                 budget; the program of search k predicts fold k. Together they give the task's locked predictions.
-  External task  one search on the full TCGA cohort of the same model, level and cutoff, with the external task's
-                 Stage 2 budget; its program, frozen, predicts the external cohort. No refitting, no recalibration.
-
-One search:
-  1. Load the top k Stage 1 candidates of that training split (stage1.export) and evaluate them, label-free, on the
-     training cohort.
-  2. Slots 1 to 2k: each Stage 1 candidate raw and with a global calibration.
-  3. Rounds: one model call per round with the task block (fixed) and the progress block (leaderboard, previous
-     round, recent failures); the reply's proposals fill that round's slots in order. A missing, unparseable,
-     invalid or repeated proposal is a failed slot.
-  4. The best slot by the selection rule (scoring.obj_key) on the training cohort is emitted as a program and checked
-     to reproduce the search's blend exactly.
-
-The task's locked predictions are then scored on its evaluation cohort with 1,000 bootstrap resamples.
-
-Writes, under <run>/stage2/<task>/: searches/<split>/ (budget.json, ledger.jsonl, calls.jsonl, prompts/, program.py,
-selected.json, verify.json, summary.json), locked_predictions.csv, summary.json.
-"""
 from __future__ import annotations
 
 import csv
@@ -42,6 +17,7 @@ from metasight2s.stage2.grammar import CompileContext, ProposalError, canonical,
 from metasight2s.stage2.llm import parse_proposals
 
 LEADERBOARD = 8
+PARITY_TOL = 1e-9
 RECENT_FAILURES = 8
 SLOT_STATUS = ("ok", "invalid", "duplicate", "missing", "compile_error", "score_error")
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
@@ -63,7 +39,6 @@ def _dump(path: Path, obj):
 
 
 def load_stage1(cand_dir: Path, top_k: int):
-    """Stage 1 candidates from <run>/stage1_candidates/<TCGA task>/<split>/ (candidates.json + cand_<i>.py)."""
     f = cand_dir / "candidates.json"
     if not f.exists():
         return [], {}
@@ -98,16 +73,9 @@ def _stage1_outputs(stage1, co, P, ctx_hint, work: Path):
             if o.shape != _shape(co):
                 raise ValueError(f"output shape {o.shape}, expected {_shape(co)}")
             outs.append(o); errs.append("")
-        except Exception as e:                      # a broken candidate fails its carried slots
+        except Exception as e:
             outs.append(np.full(_shape(co), np.nan)); errs.append(str(e))
     return outs, errs
-
-
-def _events(co):
-    y = np.asarray(co.y).astype(int)
-    if co.model == "Model_1":
-        return {"metastatic": int((y == 1).sum()), "non_metastatic": int((y == 0).sum())}
-    return {"stable": int((y == 0).sum()), "locoregional": int((y == 1).sum()), "distant": int((y == 2).sum())}
 
 
 def _caruana(co, fo):
@@ -121,7 +89,6 @@ def _caruana(co, fo):
 
 
 def search(co, label: str, cohort_note: str, stage1, s1meta, plan: dict, cfg: dict, model, out: Path, log=print) -> dict:
-    """One Stage 2 search on training cohort `co` with exactly plan['stage2_budget'] slots."""
     (out / "prompts").mkdir(parents=True, exist_ok=True)
     P = scoring.stack(co)
     y = np.asarray(co.y).astype(float)
@@ -132,12 +99,13 @@ def search(co, label: str, cohort_note: str, stage1, s1meta, plan: dict, cfg: di
     ctx = CompileContext(model=co.model, P=P, y=y, ct=ct, fo=fo, floors=dict(co.per_cancer_floor),
                          best_fm=dict(co.per_cancer_best_fm),
                          fm_auroc={k: float(v.get("auroc_macro") or 0.5) for k, v in co.fm_metrics.items()},
-                         caruana=_caruana(co, fo), stage1=s1_out)
+                         caruana=_caruana(co, fo), seed=int(cfg.get("seed", 0)), stage1=s1_out)
     key = scoring.obj_key
     plan = dict(plan, search=label, training_cohort=cohort_note,
                 selection_rule="strict pass, then zero floor deficit, then the smallest margin, then their sum",
                 search_bootstrap=int(cfg["search_bootstrap"]), provider=getattr(model, "name", "?"),
-                stage1_source=s1meta.get("source", "none"), stage1_locked=s1meta.get("locked"))
+                stage1_source=s1meta.get("source", "none"), stage1_locked=s1meta.get("locked"),
+                seed=int(cfg.get("seed", 0)))
     _dump(out / "budget.json", plan)
     log(f"  {label}: {plan['stage2_budget']} slots = {plan['carried_slots']} carried + {plan['llm_slots']} proposals "
         f"in {plan['llm_calls']} calls ({cohort_note})")
@@ -185,7 +153,7 @@ def search(co, label: str, cohort_note: str, stage1, s1meta, plan: dict, cfg: di
                 take({"base": {"op": "stage1", "index": i}, "calibration": cal,
                       "note": f"Stage 1 candidate {i} carried into Stage 2"}, "stage1_carry", 0,
                      s1_err[i] and f"Stage 1 candidate failed: {s1_err[i]}")
-        static = prompts.task_block(co, _events(co), stage1, cohort_note)
+        static = prompts.task_block(co, scoring.outcome_counts(co), scoring.fm_coverage(co), stage1, cohort_note)
         task_info = {"model": co.model, "fm_order": fo, "cancers": sorted(set(ct.tolist())), "n_stage1": len(stage1)}
         prev = []
         for r, n in enumerate(plan["proposals_per_call"], start=1):
@@ -206,7 +174,7 @@ def search(co, label: str, cohort_note: str, stage1, s1meta, plan: dict, cfg: di
                     rec["parse_error"] = reply.error or "empty reply"
             except ValueError as ex:
                 props = []; rec["parse_error"] = str(ex)
-            except Exception as ex:                  # transport failure after the client's own retries
+            except Exception as ex:
                 props = []; rec["error"] = f"{type(ex).__name__}: {ex}"
             rec["returned"] = len(props); rec["surplus_ignored"] = max(0, len(props) - n)
             calls.append(rec)
@@ -229,7 +197,7 @@ def search(co, label: str, cohort_note: str, stage1, s1meta, plan: dict, cfg: di
            "slot_status": {s: sum(1 for e in ledger if e["status"] == s) for s in SLOT_STATUS},
            "llm_calls": len(calls), "provider": plan["provider"],
            "tokens": {k: sum((c.get("usage") or {}).get(k) or 0 for c in calls) for k in TOKEN_KEYS},
-           "stage1_source": plan["stage1_source"], "stage1_locked": plan["stage1_locked"]}
+           "stage1_source": plan["stage1_source"], "stage1_locked": plan["stage1_locked"], "seed": plan["seed"]}
     if rk:
         best = rk[0]
         prov = {"search": label, "slot": best["slot"], "source": best["source"], "round": best["round"],
@@ -241,6 +209,8 @@ def search(co, label: str, cohort_note: str, stage1, s1meta, plan: dict, cfg: di
                                                 ("auroc", "std", "brier", "m_auroc", "m_std", "m_brier", "pc_deficit", "strict")}}
         res["verify"] = _parity(out / "program.py", co, blends[best["slot"]])
         _dump(out / "verify.json", res["verify"])
+        if res["verify"]["parity_max_abs_diff"] > PARITY_TOL or not res["verify"]["parity_nan_pattern_equal"]:
+            res["status"] = "failed: the emitted program does not reproduce the selected candidate"
     _dump(out / "summary.json", res)
     log(f"  {label}: {res['status']}; slots {res['slot_status']}; selected "
         f"{res.get('selected', {}).get('source')} slot {res.get('selected', {}).get('slot')}")
@@ -248,7 +218,6 @@ def search(co, label: str, cohort_note: str, stage1, s1meta, plan: dict, cfg: di
 
 
 def _parity(program: Path, co, search_blend) -> dict:
-    """The emitted program reproduces the blend the search scored, on the training cohort."""
     fn = _load_program(program)
     b = np.asarray(fn(scoring.stack(co), list(co.fm_order), co.cancer_types, scoring.build_context(co)), float)
     a = np.asarray(search_blend, float)
@@ -256,8 +225,35 @@ def _parity(program: Path, co, search_blend) -> dict:
             "parity_nan_pattern_equal": bool(np.array_equal(np.isnan(a), np.isnan(b)))}
 
 
+def split_search(T: str, hold, run_root: Path, cfg: dict, model, budget_override: int = None, log=print,
+                 reuse: bool = False) -> dict:
+    split = C.split_name(hold)
+    out = check_out_dir(run_root / "stage2" / T / "searches" / split)
+    seed, k = int(cfg.get("seed", 0)), int(cfg["carry_top_k"])
+    stage1, s1meta = load_stage1(run_root / "stage1_candidates" / T / split, k)
+    plan = B.plan(T, len(stage1), int(cfg["batch_size"]), override=budget_override)
+    if reuse and (out / "summary.json").exists() and (out / "program.py").exists():
+        res = json.loads((out / "summary.json").read_text())
+        if (res.get("status") == "done" and res.get("seed") == seed
+                and res.get("stage2_budget") == plan["stage2_budget"]):
+            log(f"  {T}/{split}: finished search found, used as it is")
+            return dict(res, reused=True)
+    label = f"{T}/{split}"
+    note = f"{T}, all folds except fold {hold}" if hold is not None else f"{T}, all folds"
+    if s1meta.get("locked") is True and len(stage1) < k:
+        res = {"search": label, "training_cohort": note,
+               "status": f"not run: Stage 1 gave {len(stage1)} program(s), {k} are carried into Stage 2",
+               "stage2_budget": plan["stage2_budget"], "slots_used": 0, "slot_status": {s: 0 for s in SLOT_STATUS},
+               "llm_calls": 0, "provider": getattr(model, "name", "?"), "tokens": {x: 0 for x in TOKEN_KEYS},
+               "stage1_source": s1meta.get("source", "none"), "stage1_locked": True, "seed": seed}
+        out.mkdir(parents=True, exist_ok=True)
+        _dump(out / "summary.json", res)
+        log(f"  {label}: {res['status']}")
+        return res
+    return search(scoring.cohort(T, hold), label, note, stage1, s1meta, plan, cfg, model, out, log)
+
+
 def run_task(task_id: str, run_root: Path, cfg: dict, model, budget_override: int = None, log=print) -> dict:
-    """All searches of a task under the locked design, then the task's locked predictions and their score."""
     out = check_out_dir(run_root / "stage2" / task_id)
     out.mkdir(parents=True, exist_ok=True)
     co_eval = scoring.cohort(task_id)
@@ -271,38 +267,52 @@ def run_task(task_id: str, run_root: Path, cfg: dict, model, budget_override: in
     ct_eval = np.asarray(co_eval.cancer_types, dtype=object)
     fid = C.fold_ids(co_eval) if tcga else None
     preds = np.full(_shape(co_eval), np.nan)
-    design = (f"cross-fitted over the {C.N_FOLDS} TCGA folds" if tcga
-              else f"frozen program from the full {T} cohort, applied unchanged")
+    design = (f"cross-fitted over the {C.N_FOLDS} TCGA folds; one more search on all folds gives the program for "
+              f"the external cohorts" if tcga else f"frozen program from the full {T} cohort, applied unchanged")
     log(f"{task_id}: {design}")
 
-    searches = []
-    for hold in C.splits_for(task_id):
-        split = C.split_name(hold)
-        co_tr = scoring.cohort(T, hold)
-        note = (f"{T}, all folds except fold {hold}" if hold is not None else f"{T}, all folds")
-        stage1, s1meta = load_stage1(run_root / "stage1_candidates" / T / split, int(cfg["carry_top_k"]))
-        plan = B.plan(task_id, len(stage1), int(cfg["batch_size"]), override=budget_override)
-        res = search(co_tr, f"{task_id}/{split}", note, stage1, s1meta, plan, cfg, model,
-                     check_out_dir(out / "searches" / split), log)
-        res["applied_to"] = f"fold {hold} of {task_id}" if tcga else f"all of {task_id}"
-        if res["status"] == "done":
-            rows = np.where(fid == hold)[0] if tcga else np.arange(len(co_eval.y))
-            fn = _load_program(out / "searches" / split / "program.py")
-            Pr = P_eval[:, rows] if co_eval.model == "Model_1" else P_eval[:, rows, :]
-            preds[rows] = np.asarray(fn(Pr, fo_eval, ct_eval[rows], scoring.build_context(co_tr)), float)
-            res["applied_rows"] = int(len(rows))
-        searches.append(res)
+    def apply(hold, rows):
+        fn = _load_program(run_root / "stage2" / T / "searches" / C.split_name(hold) / "program.py")
+        Pr = P_eval[:, rows] if co_eval.model == "Model_1" else P_eval[:, rows, :]
+        preds[rows] = np.asarray(fn(Pr, fo_eval, ct_eval[rows], scoring.build_context(scoring.cohort(T, hold))), float)
+        return int(len(rows))
 
-    summary = {"task_id": task_id, "design": design, "training_task": T, "searches": len(searches),
-               "stage2_budget_per_search": searches[0]["stage2_budget"] if searches else None,
+    searches, frozen = [], None
+    if tcga:
+        for hold in C.splits_for(task_id):
+            res = split_search(T, hold, run_root, cfg, model, budget_override, log, reuse=hold is None)
+            if hold is None:
+                res["applied_to"] = f"the external cohorts of {task_id}"
+            else:
+                res["applied_to"] = f"fold {hold} of {task_id}"
+                if res["status"] == "done":
+                    res["applied_rows"] = apply(hold, np.where(fid == hold)[0])
+            searches.append(res)
+        needed = [s for s in searches if not s["search"].endswith("/full")]
+    else:
+        full = split_search(T, None, run_root, cfg, model, budget_override, log, reuse=True)
+        frozen = {"search": full["search"], "status": full["status"], "seed": full.get("seed"),
+                  "stage2_budget": full["stage2_budget"], "stage1_locked": full["stage1_locked"],
+                  "program": str(run_root / "stage2" / T / "searches" / "full" / "program.py")}
+        if full["status"] == "done":
+            frozen["applied_rows"] = apply(None, np.arange(len(co_eval.y)))
+        needed = [full]
+
+    summary = {"task_id": task_id, "design": design, "training_task": T, "seed": int(cfg.get("seed", 0)),
+               "searches": len(searches),
+               "stage2_budget_per_search": needed[0]["stage2_budget"] if needed else None,
                "slots_used": sum(s["slots_used"] for s in searches),
                "slot_status": {k: sum(s["slot_status"][k] for s in searches) for k in SLOT_STATUS},
                "llm_calls": sum(s["llm_calls"] for s in searches),
                "tokens": {k: sum(s["tokens"][k] for s in searches) for k in TOKEN_KEYS},
-               "stage1_locked": all(s["stage1_locked"] is True for s in searches),
+               "stage1_locked": all(s["stage1_locked"] is True for s in needed),
                "per_search": searches}
-    complete = all(s["status"] == "done" for s in searches)
-    summary["status"] = "done" if complete else "incomplete: a search had no scorable candidate"
+    if frozen is not None:
+        summary["frozen_program"] = frozen
+    else:
+        summary["full_search_status"] = searches[-1]["status"]
+    complete = all(s["status"] == "done" for s in needed)
+    summary["status"] = "done" if complete else "incomplete: a search this task needs has no verified program"
     if complete:
         with scoring.bootstrap_size(int(cfg["final_bootstrap"])):
             met = scoring.evaluate(co_eval, preds)

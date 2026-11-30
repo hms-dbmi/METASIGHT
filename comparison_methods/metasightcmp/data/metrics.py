@@ -1,16 +1,3 @@
-"""Metrics for a prediction table: AUROC, its across-fold spread, Brier and AUPRC, overall and per cancer type.
-
-A prediction table has `true_label`, `cancer_type`, an optional `fold_id`, and the probability columns
-(`pred_prob_metastasis` for Model_1; `pred_prob_class0`, `pred_prob_class1`, `pred_prob_class2` for Model_2).
-
-  AUROC   Model_1: binary AUROC. Model_2: macro one-vs-rest AUROC over the classes present.
-          With a fold structure (two or more folds), the task AUROC is the mean over folds of the AUROC pooled over
-          all cancer types within the fold, with the across-fold standard deviation as its spread. Without folds,
-          it is the AUROC of all rows, with a stratified bootstrap standard deviation (N_BOOTSTRAP resamples).
-  Brier   Model_1: Brier score. Model_2: mean of the one-vs-rest Brier scores of the classes present.
-
-Rows with a missing label or a missing probability are left out.
-"""
 from __future__ import annotations
 
 from typing import List, Optional, Tuple
@@ -25,7 +12,6 @@ M2_COLS = ["pred_prob_class0", "pred_prob_class1", "pred_prob_class2"]
 
 
 def _stratified_indices(y: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Resample indices within each class, so every resample keeps the class counts."""
     parts = []
     for c in np.unique(y):
         idx_c = np.where(y == c)[0]
@@ -36,7 +22,6 @@ def _stratified_indices(y: np.ndarray, rng: np.random.Generator) -> np.ndarray:
 
 
 def _bootstrap_auroc_binary(y: np.ndarray, s: np.ndarray) -> Tuple[float, float, float]:
-    """Stratified bootstrap of the binary AUROC: (std, 2.5th percentile, 97.5th percentile)."""
     rng = np.random.default_rng(BOOTSTRAP_RNG)
     if len(np.unique(y)) < 2:
         return float("nan"), float("nan"), float("nan")
@@ -55,7 +40,6 @@ def _bootstrap_auroc_binary(y: np.ndarray, s: np.ndarray) -> Tuple[float, float,
 
 
 def _bootstrap_auroc_macro(y: np.ndarray, pmat: np.ndarray) -> Tuple[float, float, float]:
-    """Stratified bootstrap of the macro one-vs-rest AUROC: (std, 2.5th percentile, 97.5th percentile)."""
     rng = np.random.default_rng(BOOTSTRAP_RNG)
     if len(np.unique(y)) < 2:
         return float("nan"), float("nan"), float("nan")
@@ -90,7 +74,6 @@ def m1_auroc(y: np.ndarray, s: np.ndarray) -> float:
 
 
 def m2_auroc_macro(y: np.ndarray, pmat: np.ndarray) -> float:
-    """Macro one-vs-rest AUROC over the classes present."""
     per_cls = []
     for c in range(3):
         yb = (y == c).astype(int)
@@ -104,8 +87,6 @@ def m2_auroc_macro(y: np.ndarray, pmat: np.ndarray) -> float:
 
 
 def fold_pooled_aurocs(df: pd.DataFrame, model: str) -> List[float]:
-    """AUROC pooled over all cancer types within each fold, one value per fold. Folds with fewer than two usable rows
-    are skipped; [] when there is no fold_id."""
     if "fold_id" not in df.columns or df["fold_id"].dropna().empty:
         return []
     out: List[float] = []
@@ -133,8 +114,6 @@ def fold_pooled_aurocs(df: pd.DataFrame, model: str) -> List[float]:
 
 
 def _fold_avg_pooled_stats(fold_aurocs: Optional[List[float]]) -> Optional[Tuple[float, float, float, float]]:
-    """Mean of the per-fold AUROCs, their standard deviation, and mean +/- 1.96 standard errors clipped to [0, 1].
-    None with fewer than two folds."""
     vals = [a for a in (fold_aurocs or []) if a is not None and not np.isnan(a)]
     if len(vals) < 2:
         return None

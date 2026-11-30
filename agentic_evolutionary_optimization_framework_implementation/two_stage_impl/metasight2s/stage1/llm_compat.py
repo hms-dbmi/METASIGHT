@@ -1,21 +1,3 @@
-"""OpenEvolve's OpenAI client, with reasoning-model parameters for model families OpenEvolve 0.4.0 does not know.
-
-OpenEvolve 0.4.0 (`openevolve/llm/openai.py`) decides from the model name whether to send reasoning-model parameters
-(`max_completion_tokens`, no temperature or top_p): only names starting with o1, o3, o4, gpt-5 or gpt-oss. Other names,
-such as gpt-6-luna, are sent `max_tokens` and `temperature`, which the API rejects for that model ("Unsupported
-parameter: 'max_tokens' ... Use 'max_completion_tokens' instead"). For the names listed in
-EXTRA_REASONING_PREFIXES, this client builds the request exactly as OpenEvolve's own reasoning-model branch does;
-every other name goes to OpenEvolve's client unchanged.
-
-Every answered call, for every model name, is also written as one line of `<Stage 1 split folder>/calls.jsonl`
-(the folder in METASIGHT2S_STAGE1_DIR, set by stage1/run.py; nothing is written when it is unset, as in the connection
-test): model requested and served, request id, finish reason, prompt, cached, completion and reasoning tokens,
-latency. A call that fails and is retried is not written, as in Stage 2. OpenEvolve itself keeps tokens only in its
-log, and its checkpoints can miss the last calls of a run (stage1/run.py).
-
-Attached through OpenEvolve's `LLMModelConfig.init_client` hook (`make_client`, module level so OpenEvolve's worker
-processes can unpickle it).
-"""
 from __future__ import annotations
 
 import asyncio
@@ -41,7 +23,6 @@ class ReasoningParamsOpenAILLM(OpenAILLM):
     async def generate_with_context(self, system_message, messages, **kwargs):
         if not needs_reasoning_params(self.model) or self.manual_mode:
             return await super().generate_with_context(system_message, messages, **kwargs)
-        # From here on: OpenEvolve 0.4.0 OpenAILLM.generate_with_context, its reasoning-model branch, seed and retries.
         formatted_messages = [{"role": "system", "content": system_message}]
         formatted_messages.extend(messages)
         params = {
@@ -80,7 +61,6 @@ class ReasoningParamsOpenAILLM(OpenAILLM):
 
 
     async def _call_api(self, params):
-        # OpenEvolve 0.4.0 OpenAILLM._call_api (request, last_usage, log line, return value), plus the call log line.
         if self.client is None:
             raise RuntimeError("OpenAI client is not initialized (manual_mode enabled?)")
         loop = asyncio.get_event_loop()
@@ -111,7 +91,6 @@ class ReasoningParamsOpenAILLM(OpenAILLM):
 
 
 def log_call(params, response, latency: float) -> None:
-    """One line of the Stage 1 call log for an answered call (no-op without METASIGHT2S_STAGE1_DIR)."""
     d = os.environ.get(STAGE1_DIR_ENV)
     if not d:
         return
@@ -133,18 +112,15 @@ def log_call(params, response, latency: float) -> None:
 
 
 def read_calls(stage1_dir: Path) -> list:
-    """The rows of a Stage 1 split's call log ([] when it has none)."""
     f = Path(stage1_dir) / CALL_LOG
     return [json.loads(x) for x in f.read_text().splitlines() if x.strip()] if f.exists() else []
 
 
 def make_client(model_cfg):
-    """`LLMModelConfig.init_client` for every Stage 1 model."""
     return ReasoningParamsOpenAILLM(model_cfg)
 
 
 def attach(config):
-    """Use this client for every model of an OpenEvolve Config; returns the Config."""
     for m in list(config.llm.models) + list(config.llm.evaluator_models):
         m.init_client = make_client
     return config

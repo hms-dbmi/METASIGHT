@@ -1,20 +1,3 @@
-"""Prediction files.
-
-    <out>/predictions/slide_level/<task>__<method>[__s<seed>].csv     one row per cohort row (slide or case)
-    <out>/predictions/patient_level/<task>__<method>[__s<seed>].csv   one row per patient
-
-slide_level  the cohort's rows in cohort order: the identifier (`row_id` = patient_id|slide_id for TCGA, `slide_id`
-             or `case_id` for an external cohort), `patient_id` and `fold_id` for TCGA, `true_label`, `cancer_type`
-             and the probabilities: `pred_prob_metastasis` and `pred_prob_no_metastasis` for Model_1;
-             `pred_prob_class0`, `pred_prob_class1`, `pred_prob_class2` for Model_2. Written by the baselines and the
-             searches, which predict rows.
-patient_level  `patient_id` (or the row identifier when the cohort has one row per patient), `cancer_type`,
-             `true_label`, `fold_id` when the cohort has folds, `n_slides`, and the probabilities
-             (`pred_prob_metastasis` for Model_1, the three class probabilities for Model_2). The scores are computed
-             from these files (evaluate.py).
-
-Baseline files have no seed in their name: the baselines have no random element.
-"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -37,12 +20,10 @@ def file_name(task_id: str, method: str, seed: Optional[int] = None) -> str:
 
 
 def slide_table(co, rows: np.ndarray) -> pd.DataFrame:
-    """The cohort's rows with a row prediction each."""
     return cb._df_from_blend(rows, co)
 
 
 def patient_table(co, patient_pred: np.ndarray) -> pd.DataFrame:
-    """One row per patient with a patient prediction each, in the order of units.patient_labels."""
     ids, y, cancers, folds, n_rows = U.patient_labels(co)
     id_name = "patient_id" if U.has_patients(co) else (co.id_col if co.id_col != "row_id" else "slide_id")
     out = pd.DataFrame({id_name: ids, "cancer_type": cancers, "true_label": y})
@@ -57,8 +38,6 @@ def patient_table(co, patient_pred: np.ndarray) -> pd.DataFrame:
 
 def write(out_dir: Path, co, method: str, seed: Optional[int], rows: Optional[np.ndarray] = None,
           patients: Optional[np.ndarray] = None) -> Path:
-    """Write the files of one method and seed. `rows`: row predictions (the patient file is their mean within each
-    patient); `patients`: patient predictions from a method fitted on patients (no slide-level file)."""
     out_dir = Path(out_dir)
     name = file_name(co.task_id, method, seed)
     if rows is not None:

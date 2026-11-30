@@ -1,24 +1,3 @@
-"""Fitting the stacking methods.
-
-Partitions
-  TCGA task      cross-fitted: fold k is predicted by a model fitted on the other folds.
-  external task  fitted on the full TCGA cohort of the same model, level and cutoff, frozen, and applied unchanged to
-                 the external cohort. No external outcome is used for fitting, selection or calibration.
-
-Unit: the patient. Foundation-model (FM) probabilities are averaged within each patient before fitting and before
-prediction (units.patient_stack). When the predicted cohort has one row per patient, the rows of both cohorts are
-used as they are.
-
-Tuning budget: each method gets `budget` hyperparameter configurations per training set, drawn without replacement
-from its grid (stackers.GRIDS) with a fixed seed. The configuration is selected by inner stratified
-cross-validation on the training set (pooled AUROC, ties broken by log loss) and refitted on the whole training set.
-A grid with fewer than `budget` configurations is used in full. With more than SELECT_SUBSAMPLE_MAX training units,
-the selection runs on a stratified subsample of that size with two inner folds; the refit always uses every unit.
-
-Missing FM coverage: ridge, elasticnet and logistic get mean imputation (means from the training set) and one
-indicator column per FM; gbm takes NaN as it is and gets the indicator columns; nnls and bma renormalize their
-weights over the FMs that cover each unit. The design is fixed at fit time and reused when the model is applied.
-"""
 from __future__ import annotations
 
 import itertools
@@ -36,18 +15,16 @@ from metasightcmp.data import cohorts as C
 from metasightcmp.stacking import stackers as S
 
 LOGIT_CLIP = 1e-4
-SELECT_SUBSAMPLE_MAX = 8000       # training units used for the inner selection, at most
+SELECT_SUBSAMPLE_MAX = 8000
 N_JOBS = int(os.environ.get("METASIGHTCMP_JOBS", "-1"))
 
 
-# --------------------------------------------------------------------------- design matrix
 def _logit(p):
     p = np.clip(p, LOGIT_CLIP, 1 - LOGIT_CLIP)
     return np.log(p / (1 - p))
 
 
 def build_features(arr: np.ndarray, use_logit: bool = True):
-    """(K, N, C) stack -> (X, miss): X (N, K*C) with NaN where an FM does not cover a unit, miss (N, K) indicators."""
     A = np.asarray(arr, dtype=float)
     K, N, C = A.shape
     miss = np.isnan(A[:, :, 0]).T.astype(float)
@@ -72,8 +49,6 @@ def impute_apply(X, mu):
 
 
 def design(arr, use_logit=True, mu=None, add_indicators=None):
-    """The design matrix. `mu` and `add_indicators` are decided at fit time (indicators are added when the training
-    set has an uncovered FM) and passed back unchanged when the model is applied."""
     X, miss = build_features(arr, use_logit)
     if mu is None:
         mu = impute_fit(X)
@@ -85,10 +60,7 @@ def design(arr, use_logit=True, mu=None, add_indicators=None):
     return Xi, mu, bool(add_indicators)
 
 
-# --------------------------------------------------------------------------- configurations
 def sample_configs(name: str, budget: int, seed: int):
-    """(configurations, count): `budget` configurations drawn without replacement from the method's grid, or the whole
-    grid when it is smaller."""
     grid = S.GRIDS[name]
     if not grid:
         return [{}], 1
@@ -102,7 +74,6 @@ def sample_configs(name: str, budget: int, seed: int):
 
 
 def _inner_score(y, P, n_classes):
-    """(pooled AUROC, log loss); the AUROC is macro one-vs-rest for three classes."""
     y = np.asarray(y).astype(int)
     present = np.unique(y)
     if len(present) < 2:
@@ -122,9 +93,7 @@ def _inner_score(y, P, n_classes):
     return au, ll
 
 
-# --------------------------------------------------------------------------- fit and apply
 def _fit_one(name, cfg, arr_tr, y_tr, n_classes, seed, use_logit):
-    """(model, apply): apply(arr) -> (N, n_classes), with the design fixed at fit time."""
     if name in S.WEIGHT_FAMILIES:
         m = S.make(name, seed, **cfg).fit(arr_tr, y_tr, n_classes)
         return m, (lambda arr: m.predict_proba(arr))
@@ -139,7 +108,7 @@ def _fit_one(name, cfg, arr_tr, y_tr, n_classes, seed, use_logit):
         return m, (lambda arr: m.predict_proba(
             design(arr, use_logit, mu=mu, add_indicators=use_ind)[0]))
 
-    def _prep(arr):                                    # gbm: NaN kept
+    def _prep(arr):
         Xa, mi = build_features(arr, use_logit)
         return np.hstack([Xa, mi]) if use_ind else Xa
 
@@ -148,7 +117,6 @@ def _fit_one(name, cfg, arr_tr, y_tr, n_classes, seed, use_logit):
 
 
 def _selection_subsample(arr_tr, y_tr, seed, limit=SELECT_SUBSAMPLE_MAX):
-    """(arr, y, n, inner folds) for the inner selection: everything up to `limit` units, else a stratified subsample."""
     n = len(y_tr)
     if n <= limit:
         return arr_tr, np.asarray(y_tr).astype(int), n, 3
@@ -164,8 +132,6 @@ def _selection_subsample(arr_tr, y_tr, seed, limit=SELECT_SUBSAMPLE_MAX):
 
 
 def select_and_fit(name, arr_tr, y_tr, n_classes, budget, seed, use_logit=True, n_inner=3):
-    """Select among `budget` configurations by inner cross-validation on the training set, then refit the selected
-    one on the whole training set. Returns (apply, configuration, configurations evaluated, selection record)."""
     cfgs, n_eval = sample_configs(name, budget, seed)
     y_tr = np.asarray(y_tr).astype(int)
 
@@ -233,7 +199,7 @@ def _fit_tcga(co, name, budget, seed, use_logit, checkpoint):
         P[te] = pred
         info.append(rec)
     miss = np.isnan(P).any(axis=1)
-    if miss.any():                                     # units without a fold: a model fitted on every unit
+    if miss.any():
         apply_fn, cfg, n_eval, sinfo = select_and_fit(name, arr, y, n_classes, budget, seed, use_logit)
         P[miss] = apply_fn(arr[:, miss, :])
         info.append({"fold": "unassigned", "n_train": int(len(y)), "n_test": int(miss.sum()), "cfg": cfg,
@@ -245,8 +211,6 @@ _FROZEN = {}
 
 
 def _fit_external(co, name, budget, seed, use_logit):
-    """One frozen TCGA fit per (method, model, level, cutoff, FMs, budget, seed, unit), shared by every external
-    cohort it applies to."""
     n_classes = 2 if co.model == "Model_1" else 3
     by_patient = U.has_patients(co)
     tr_co = C.build_cohort(C.tcga_match(co.task_id), None)
@@ -275,8 +239,6 @@ def _fit_external(co, name, budget, seed, use_logit):
 
 def predict(task_id: str, name: str, budget: int = S.DEFAULT_BUDGET, seed: int = 0, use_logit: bool = True,
             checkpoint: Optional[object] = None):
-    """Patient predictions of stacking method `name` on the task's cohort, in the order of units.patient_labels:
-    (predictions, record). Model_1: (N,) probability of metastasis; Model_2: (N, 3)."""
     co = C.build_cohort(task_id)
     if not co.viable:
         raise ValueError(f"{task_id}: {co.reason}")

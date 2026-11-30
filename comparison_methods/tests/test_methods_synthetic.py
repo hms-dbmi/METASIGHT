@@ -1,15 +1,3 @@
-"""Every method end to end on synthetic data, with small budgets. Takes a few minutes.
-  * every task of the synthetic folder builds a cohort; a TCGA training cohort without fold k holds exactly the full
-    cohort's rows outside fold k, and its Caruana weights and best foundation model come from those rows only;
-  * the baselines predict every row; the standard ensemble equals the mean over the covering foundation models;
-  * a search evaluates exactly its budget of distinct candidates, gives the same record when it is repeated, and its
-    selected program reproduces the predictions; searches with different seeds use different random streams;
-  * every stacking method gives one finite prediction per patient, and the same predictions when it is repeated;
-  * prediction files hold every row and every patient once, in cohort order; a patient's prediction is the mean of
-    the predictions of that patient's rows;
-  * the evaluation reads the files back and writes its tables; a method compared with itself has difference 0.
-Run: python tests/test_methods_synthetic.py
-"""
 from __future__ import annotations
 
 import os
@@ -37,16 +25,16 @@ TMP = Path(tempfile.mkdtemp(prefix="mcmp_synthetic_"))
 os.environ["METASIGHTCMP_DATA"] = str(TMP / "data")
 os.environ["METASIGHTCMP_RUNS"] = str(TMP / "runs")
 
-import make_synthetic_data  # noqa: E402
+import make_synthetic_data
 
 make_synthetic_data.main(TMP / "data", seed=0)
 
-from metasightcmp import baselines as B, evaluate as E, predictions as PW, run as RUN, units as U  # noqa: E402
-from metasightcmp.data import cohorts as C  # noqa: E402
-from metasightcmp.data.task_registry import list_tasks  # noqa: E402
-from metasightcmp.search import interp, run as SR  # noqa: E402
-from metasightcmp.search.space import Space  # noqa: E402
-from metasightcmp.stacking import fit as SF, stackers as S  # noqa: E402
+from metasightcmp import baselines as B, evaluate as E, predictions as PW, run as RUN, units as U
+from metasightcmp.data import cohorts as C
+from metasightcmp.data.task_registry import list_tasks
+from metasightcmp.search import interp, run as SR
+from metasightcmp.search.space import Space
+from metasightcmp.stacking import fit as SF, stackers as S
 
 OUT = TMP / "runs"
 TASKS = [t.task_id for t in list_tasks()]
@@ -90,7 +78,7 @@ def test_baselines():
             got = pt[PW.prob_cols(co.model)].to_numpy(float)
             want = U.to_patients(co, pred[m]).reshape(len(ids), -1)
             assert np.allclose(got, want)
-            if U.has_patients(co):                       # the mean over the patient's rows
+            if U.has_patients(co):
                 d = sl.assign(p=co.patient_ids).groupby("p", sort=False)[PW.prob_cols(co.model)].mean()
                 assert np.allclose(d.to_numpy(float), got)
 
@@ -101,22 +89,37 @@ def test_search():
     rec_dir = OUT / "search"
     for t in SEARCH_TASKS:
         co = C.build_cohort(t)
+        T = C.tcga_match(t)
         for h in C.splits_for(t):
             recs = {}
             for m in SR.METHODS:
                 for s in (0, 1):
-                    r = json.loads(SR.record_path(rec_dir, t, h, m, s).read_text())
+                    r = json.loads(SR.record_path(rec_dir, T, h, m, s).read_text())
                     assert r["n_evaluated"] == BUDGET == r["budget"] and r["n_ok"] >= 1
-                    assert r["search_task"] == C.tcga_match(t) and r["held_out_fold"] == h
+                    assert r["task_id"] == r["search_task"] == T and r["held_out_fold"] == h
                     recs[(m, s)] = r
-            assert SR.stream_key(t, h, "random_search", 0) != SR.stream_key(t, h, "random_search", 1)
+            assert SR.stream_key(T, h, "random_search", 0) != SR.stream_key(T, h, "random_search", 1)
+        if t != T:
+            assert not list(rec_dir.glob(f"{t}__*"))
         for m in SR.METHODS:
             b = SR.predict(t, m, 0, rec_dir)
             assert np.isfinite(b).all() and len(b) == len(co.cohort_ids)
             sl = pd.read_csv(OUT / "predictions" / "slide_level" / PW.file_name(t, m, 0))
             assert np.allclose(sl[PW.prob_cols(co.model)].to_numpy(float), b.reshape(len(b), -1))
-    # a repeated search gives the same record, and the selected program reproduces its training-cohort score
-    t, h = "M1_HANCOCK_slide", None
+    full = lambda m: json.loads(SR.record_path(rec_dir, "M1_TCGA_slide", None, m, 0).read_text())["best_spec"]
+    for m in SR.METHODS:
+        for e in ("M1_HANCOCK_slide", "M1_CPTAC_slide"):
+            co = C.build_cohort(e)
+            want = interp.run_blend(full(m), C.stack(co), list(co.fm_order), np.asarray(co.cancer_types, dtype=object), None)
+            assert np.array_equal(SR.predict(e, m, 0, rec_dir), np.asarray(want, float))
+    budgets = pd.read_csv(PKG / "config" / "search_budget.csv").set_index("task_id").candidate_budget
+    assert all(budgets[t] == budgets[C.tcga_match(t)] for t in TASKS) and set(budgets) == {285, 291}
+    try:
+        SR.run_split("M1_HANCOCK_slide", None, list(SR.METHODS), [0], BUDGET, rec_dir)
+        raise AssertionError("a search was run for an external task")
+    except ValueError:
+        pass
+    t, h = "M1_TCGA_slide", None
     tr = C.build_cohort(C.tcga_match(t), h)
     sp = Space(tr)
     for m in SR.METHODS:
@@ -145,7 +148,7 @@ def test_stacking():
             rec = json.loads((OUT / "stacking" / f"{t}__{m}__s0.json").read_text())
             n_cfg = [f["n_configs_evaluated"] for f in rec["folds"]] if "folds" in rec else [rec["n_configs_evaluated"]]
             assert all(n == (1 if m in ("logistic", "nnls", "bma") else 4) for n in n_cfg), (t, m, n_cfg)
-    for t in ("M1_TCGA_slide", "M1_CPTAC_slide", "M2_DFCI_slide_cutoff365"):       # repeatable
+    for t in ("M1_TCGA_slide", "M1_CPTAC_slide", "M2_DFCI_slide_cutoff365"):
         for m in ("ridge", "gbm", "nnls"):
             pt = pd.read_csv(OUT / "predictions" / "patient_level" / PW.file_name(t, m, 0), float_precision="round_trip")
             again, _rec = SF.predict(t, m, 4, 0)
@@ -156,19 +159,37 @@ def test_stacking():
 def test_evaluate():
     pred = OUT / "predictions" / "patient_level"
     E.main(["--predictions", str(pred), "--reference-method", "standard_ensemble", "--out", str(OUT / "tables"),
-            "--n-perm", "200", "--min-events", "5"])
+            "--n-perm", "200", "--n-boot", "200", "--min-events", "5"])
     pr = pd.read_csv(OUT / "tables" / "per_task.csv")
     sa = pd.read_csv(OUT / "tables" / "summary_auroc.csv")
     assert "standard_ensemble" not in set(pr.method) and len(sa) >= 9
     assert ((pr.auroc_ci_lo <= pr.d_auroc + 1e-12) & (pr.d_auroc <= pr.auroc_ci_hi + 1e-12)).mean() > 0.9
+    assert (pr.auroc_test[pr.task_id.str.startswith("M1_")] == "DeLong").all()
+    assert (pr.auroc_test[pr.task_id.str.startswith("M2_")] == "permutation").all() and (pr.brier_test == "bootstrap").all()
+    assert set(pr.seed) <= {-1, 0} and pr.auroc_p.between(0, 1).all() and pr.brier_p.between(0, 1).all()
+    for c in ("reference_auroc", "method_auroc", "reference_brier", "method_brier"):
+        assert ((pr[c + "_ci_lo"] <= pr[c] + 1e-12) & (pr[c] <= pr[c + "_ci_hi"] + 1e-12)).mean() > 0.9, c
+    _al, prb, _sa, _sb, _sk = E.compare([str(pred)], reference_method="standard_ensemble", n_perm=50, n_boot=50, report_seed="best")
+    assert (prb.d_auroc <= pr.set_index(["task_id", "method"]).d_auroc.reindex(
+        pd.MultiIndex.from_frame(prb[["task_id", "method"]])).to_numpy() + 1e-12).all()
     ref = TMP / "ref"
     ref.mkdir()
     for t in TASKS:
         shutil.copy(pred / PW.file_name(t, "validation_weighted_ensemble"), ref / f"{t}.csv")
-    _al, pr2, _sa, _sb, _sk = E.compare([str(pred)], str(ref), n_perm=100)
+    _al, pr2, _sa, _sb, _sk = E.compare([str(pred)], str(ref), n_perm=100, n_boot=100)
     same = pr2[pr2.method == "validation_weighted_ensemble"]
     assert len(same) and (same.d_auroc == 0).all() and (same.d_brier == 0).all()
-    assert (same.auroc_p_delong == 1).all() and (same.brier_p_permutation == 1).all()
+    assert (same.auroc_p == 1).all() and (same.brier_p == 1).all()
+    rng = np.random.default_rng(0)
+    yb = rng.integers(0, 2, 60); pb = rng.random(60)
+    y3 = rng.integers(0, 3, 90); p3 = rng.dirichlet([1, 1, 1], 90)
+    assert np.isclose(E._auroc_rows(yb, pb[None, :])[0], E.auroc(yb, pb))
+    assert np.isclose(E._auroc_rows(y3, p3[None, :, :])[0], E.auroc(y3, p3))
+    d3, p_perm = E.permutation_auroc(y3, p3, p3[::-1].copy(), 200, rng)
+    assert np.isclose(d3, E.auroc(y3, p3) - E.auroc(y3, p3[::-1])) and 0 < p_perm <= 1
+    good = np.clip(yb + rng.normal(0, 0.2, 60), 0, 1)
+    bs = E.bootstrap(yb, good, 1 - good, 400, rng)
+    assert bs["brier_p"] < 0.05 and bs["d_brier_ci"][1] < 0 and bs["d_auroc_ci"][0] > 0
     y = np.array([0, 0, 1, 1, 0, 1, 0, 1, 0, 1] * 2)
     p = np.linspace(0, 1, 20)
     q = p[::-1].copy()

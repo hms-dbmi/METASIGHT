@@ -1,17 +1,3 @@
-"""Command line for the two-stage package (locked design, data/cohorts.py). Run from two_stage_impl/:
-
-    python -m metasight2s.pipeline plan [TASK ...]                         budget plan (no API, no data)
-    python -m metasight2s.pipeline stage1-render TASK --run R [--split S]  OpenEvolve inputs (no API)
-    python -m metasight2s.pipeline stage1-run TASK --run R [--split S] --allow-api [--model M] [--iterations N]
-    python -m metasight2s.pipeline stage1-export TASK --run R [--split S]  top-k Stage 1 candidates per split
-    python -m metasight2s.pipeline stage1-import TASK --run R --from DIR   existing Stage 1 programs (tests)
-    python -m metasight2s.pipeline stage2 TASK --run R [--provider P] [--model M] [--allow-api]
-    python -m metasight2s.pipeline accounting --run R                      per-task budget and call accounting
-    python -m metasight2s.pipeline check-api --run R --allow-api [--stage1 M ...] [--openai M ...] [--anthropic M ...]
-
-TASK may be `all` (the 36 tasks of stage2_budget.csv). Stage 1 commands take TCGA tasks (an external task is mapped
-to its TCGA task); --split is h0..h4, full, or all (default). Runs are written under runs/<R>/ (or METASIGHT2S_RUNS).
-"""
 from __future__ import annotations
 
 import argparse
@@ -44,7 +30,6 @@ def _is_tcga(task_id):
 
 
 def _tcga_tasks(names):
-    """TCGA tasks for Stage 1: the TCGA tasks named, and the TCGA task of each external task named."""
     from metasight2s.data import cohorts
     out = []
     for t in _tasks(names):
@@ -58,27 +43,41 @@ def _splits(s):
     return list(SPLITS) if s in (None, "all") else [s]
 
 
+def _run_seed(root: Path, seed: int) -> int:
+    f = root / "seed.json"
+    if f.exists():
+        have = int(json.loads(f.read_text())["seed"])
+        if have != int(seed):
+            sys.exit(f"run {root.name} was started with --seed {have}; use another --run for --seed {seed}")
+    else:
+        root.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"seed": int(seed)}))
+    return int(seed)
+
+
 def cmd_plan(a):
     cfg = yaml.safe_load(CFG.read_text())
     k = a.carry if a.carry is not None else cfg["carry_top_k"]
     w = csv.writer(sys.stdout)
-    w.writerow(["task_id", "candidate_budget", "stage1_run", "stage1_min_iterations", "stage1_max_iterations",
+    w.writerow(["task_id", "candidate_budget", "stage1_runs", "stage1_min_iterations", "stage1_max_iterations",
                 "searches", "stage2_slots_per_search", "carried_slots", "llm_slots", "llm_calls_per_search",
-                "proposals_per_call", "stage2_calls_task", "trained_on"])
-    tot, runs = 0, {}
+                "proposals_per_call", "stage2_calls_task", "program_from"])
+    tot, n_searches, runs = 0, 0, {}
     for t in _tasks(a.tasks):
-        p = B.plan(t, k, cfg["batch_size"])
-        n = 5 if _is_tcga(t) else 1
         T = B.tcga_task(t)
-        lims = {s: B.stage1_limits(T, s) for s in (["h0", "h1", "h2", "h3", "h4"] if n == 5 else ["full"])}
-        runs.update({(T, s): v for s, v in lims.items()})
-        lo = min(v["min_iterations"] for v in lims.values()); hi = max(v["max_iterations"] for v in lims.values())
-        tot += n * p["llm_calls"]
-        w.writerow([t, p["candidate_budget"], f"{T} h0 to h4" if n == 5 else f"{T} full", lo, hi, n,
+        p = B.plan(T, k, cfg["batch_size"])
+        splits = B.searches(t)
+        runs.update({(T, s): B.stage1_limits(T, s) for s in (splits or ["full"])})
+        lim = B.stage1_limits(T, "full")
+        tot += len(splits) * p["llm_calls"]; n_searches += len(splits)
+        w.writerow([t, p["candidate_budget"], f"{T} h0 to h4 and full" if splits else f"{T} full (run for {T})",
+                    lim["min_iterations"], lim["max_iterations"], len(splits),
                     p["stage2_budget"], p["carried_slots"], p["llm_slots"], p["llm_calls"],
-                    "/".join(str(x) for x in sorted(set(p["proposals_per_call"]), reverse=True)), n * p["llm_calls"],
-                    "TCGA, 4 of 5 folds per search" if n == 5 else "TCGA, all folds"])
-    print(f"# total Stage 2 model calls: {tot}", file=sys.stderr)
+                    "/".join(str(x) for x in sorted(set(p["proposals_per_call"]), reverse=True)),
+                    len(splits) * p["llm_calls"],
+                    "its own searches: one per held-out fold, and one on all folds for the external cohorts"
+                    if splits else f"the search of {T} on all folds, applied unchanged"])
+    print(f"# Stage 2 searches: {n_searches}, model calls: {tot}", file=sys.stderr)
     print(f"# Stage 1 runs: {len(runs)}, model calls at least {sum(v['min_iterations'] for v in runs.values())}, "
           f"at most {sum(v['max_iterations'] for v in runs.values())}", file=sys.stderr)
 
@@ -88,7 +87,8 @@ def cmd_stage1_render(a):
     from metasight2s.stage1.render import render
     for T in _tcga_tasks(a.tasks):
         for s in _splits(a.split):
-            print(json.dumps(render(T, run_dir(a.run) / "stage1" / T / s, cohorts.parse_split(s))))
+            print(json.dumps(render(T, run_dir(a.run) / "stage1" / T / s, cohorts.parse_split(s),
+                                    _run_seed(run_dir(a.run), a.seed))))
 
 
 def cmd_stage1_run(a):
@@ -96,7 +96,7 @@ def cmd_stage1_run(a):
     for T in _tcga_tasks(a.tasks):
         for s in _splits(a.split):
             print(json.dumps(run_stage1(T, s, run_dir(a.run), allow_api=a.allow_api, iterations=a.iterations,
-                                        model=a.model)))
+                                        model=a.model, seed=_run_seed(run_dir(a.run), a.seed))))
 
 
 def cmd_stage1_export(a):
@@ -132,6 +132,7 @@ def cmd_stage2(a):
         cfg.setdefault(cfg["provider"], {})["model"] = a.model
     model = make_model(cfg, allow_api=a.allow_api)
     root = run_dir(a.run)
+    cfg["seed"] = _run_seed(root, a.seed)
     (root / "stage2_config.json").write_text(json.dumps(cfg, indent=2))
     for t in _tasks(a.tasks):
         run_task(t, root, cfg, model, budget_override=a.budget_override)
@@ -154,12 +155,14 @@ def cmd_accounting(a):
         T = cohorts.tcga_match(t)
         splits = [p["search"].split("/")[-1] for p in s.get("per_search", [])]
         s1 = [_stage1_record(root, T, sp) for sp in splits]
+        frozen = s.get("frozen_program") or {}
         its = [r.get("stage1_iterations") for r in s1]
         ncalls = [r.get("stage1_calls") for r in s1]
         s1tok = lambda k: sum((r.get("stage1_tokens") or {}).get(k) or 0 for r in s1)
-        rows.append({"task_id": t, "design": s.get("design"), "training_task": T, "searches": s.get("searches"),
+        rows.append({"task_id": t, "design": s.get("design"), "training_task": T, "seed": s.get("seed"),
+                     "searches": s.get("searches"), "program_from": frozen.get("search", ""),
                      "stage1_source": ";".join(sorted({r.get("source", "none") for r in s1})),
-                     "stage1_locked": all(r.get("locked") is True for r in s1),
+                     "stage1_locked": s.get("stage1_locked"),
                      "stage1_calls": "+".join(str(i) for i in ncalls) if all(i is not None for i in ncalls) else "",
                      "stage1_iterations": "+".join(str(i) for i in its) if all(i is not None for i in its) else "",
                      "stage1_prompt_tokens": s1tok("prompt_tokens"), "stage1_cached_tokens": s1tok("cached_tokens"),
@@ -196,6 +199,9 @@ def main(argv=None):
             p.add_argument("--split", choices=list(SPLITS) + ["all"], default="all")
         if name in ("stage1-run", "stage2"):
             p.add_argument("--allow-api", action="store_true")
+        if name in ("stage1-render", "stage1-run", "stage2"):
+            p.add_argument("--seed", type=int, default=0,
+                           help="the run's random seed (default 0); one run folder holds one seed")
         if name == "stage1-run":
             p.add_argument("--iterations", type=int)
             p.add_argument("--model", help="override the template's model, for a test")

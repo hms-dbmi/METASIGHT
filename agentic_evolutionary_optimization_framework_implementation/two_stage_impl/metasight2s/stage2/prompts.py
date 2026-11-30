@@ -1,7 +1,3 @@
-"""Stage 2 prompts: one system prompt for every task, a task block that stays fixed through a task's rounds, and a
-progress block that changes each round. Each round is a single request built from the current state; no
-conversation history is carried between rounds.
-"""
 from __future__ import annotations
 
 import json
@@ -73,13 +69,13 @@ def _f(v, nd=4):
         return "n/a"
 
 
-def task_block(co, events: dict, stage1: list, cohort_note: str) -> str:
-    """Fixed for all rounds of a search: the training cohort, its baselines, floors and the Stage 1 candidates."""
+def task_block(co, events: dict, coverage: dict, stage1: list, cohort_note: str) -> str:
     L = [f"# Training cohort: {cohort_note}",
          f"Cohort {co.dataset}, {co.model} ({'metastasis at diagnosis, binary' if co.model == 'Model_1' else 'trajectory, three classes'}), "
          f"level {co.level}, cutoff {co.cutoff if co.cutoff is not None else 'n/a'}; {len(co.y)} samples.",
          f"Outcomes: {json.dumps(events)}.",
          f"FMs (in this order): {', '.join(co.fm_order)}; single best FM: {co.single_best_fm}.",
+         "FM coverage (samples with a prediction): " + ", ".join(f"{k} {v}" for k, v in coverage.items()) + ".",
          "FM AUROC on this cohort: " + ", ".join(f"{k} {_f(v.get('auroc_macro'))}" for k, v in co.fm_metrics.items()) + ".",
          "", "Baselines (AUROC / across-fold std / Brier):"]
     for b in ("single_best", "ENSEMBLE_Sim", "ENSEMBLE_Val"):

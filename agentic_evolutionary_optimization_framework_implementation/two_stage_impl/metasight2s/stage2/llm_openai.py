@@ -1,8 +1,3 @@
-"""Stage 2 proposals from GPT, through the `openai` SDK (Chat Completions, JSON-object output).
-
-Loaded only through llm.make_model, which refuses unless API calls are explicitly enabled. Default model:
-gpt-6-luna. The client reads OPENAI_API_KEY from the environment.
-"""
 from __future__ import annotations
 
 import time

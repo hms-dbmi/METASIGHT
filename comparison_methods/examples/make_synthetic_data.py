@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""Write a small synthetic input data folder in the layout of DATA_FORMAT.md.
-
-The data are random: labels and foundation-model (FM) probabilities are drawn from a simple latent-variable model,
-with FM quality varying by FM and cancer type, incomplete FM coverage, and a shifted distribution in the external
-cohorts. They exist only to run the code end to end; no number computed on them means anything.
-
-    python examples/make_synthetic_data.py OUT_DIR [--seed 0]
-
-Tasks written (names follow the task naming scheme so the candidate budgets in config/search_budget.csv apply):
-    TCGA:     M1_TCGA_slide, M1_TCGA_patch, M2_TCGA_slide_cutoff365
-    external: M1_HANCOCK_slide, M1_DFCI_patch, M2_DFCI_slide_cutoff365 (one row per patient)
-              M1_CPTAC_slide (several slides per patient, with a `patient_id` column)
-"""
 from __future__ import annotations
 
 import argparse
@@ -32,7 +19,7 @@ TASKS = [
 FMS = {"patch": ["CHIEF", "GIGAPATH", "KEEP", "MUSK"], "slide": ["CHIEF", "GIGAPATH"]}
 TCGA_CANCERS = ["BRCA", "COAD", "KIRC", "LUAD"]
 EXTERNAL = {"HANCOCK": (["LUAD", "BRCA"], 180), "DFCI": (["BRCA", "COAD", "LUAD"], 210), "CPTAC": (["LUAD", "KIRC"], 120)}
-MULTI_SLIDE = {"CPTAC"}                                      # external cohorts with several slides per patient
+MULTI_SLIDE = {"CPTAC"}
 M1_RATE = {"BRCA": 0.15, "COAD": 0.25, "KIRC": 0.2, "LUAD": 0.3}
 M2_PROBS = [0.7, 0.15, 0.15]
 
@@ -54,7 +41,6 @@ def _labels(rng, model, cancers):
 
 
 def _fm_probs(rng, model, fm_quality, label, latent, cancer, shift):
-    """One FM's probabilities for rows with the given label, latent signal and cancer type."""
     q = np.array([fm_quality[c] for c in cancer])
     if model == "Model_1":
         logit = q * latent - 1.5 + shift + rng.normal(0, 0.8, len(label))
@@ -78,7 +64,7 @@ def _tcga_task(rng, out: Path, model, level, quality):
     label = _labels(rng, model, cancers)
     pat_latent = 1.2 * (label > 0) + rng.normal(0, 1.0, n_pat)
     folds = np.zeros(n_pat, dtype=int)
-    for c in TCGA_CANCERS:                                   # folds by patient, balanced within cancer type
+    for c in TCGA_CANCERS:
         idx = rng.permutation(np.where(cancers == c)[0])
         folds[idx] = np.arange(len(idx)) % 5
     rows = []
@@ -105,7 +91,7 @@ def _external_task(rng, out: Path, dataset, model, level, quality):
     label = _labels(rng, model, cancers)
     latent = 1.0 * (label > 0) + rng.normal(0, 1.1, n)
     id_col = "slide_id" if model == "Model_1" else "case_id"
-    if dataset in MULTI_SLIDE:                               # one to three slides per patient
+    if dataset in MULTI_SLIDE:
         reps = rng.integers(1, 4, n)
         pat = np.repeat(np.arange(n), reps)
         patient = np.array([f"SYN-{dataset}-{i:04d}" for i in pat])
@@ -142,7 +128,7 @@ def main(out_dir: Path, seed: int = 0) -> Path:
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description="Write a small synthetic input data folder for the comparison methods.")
     ap.add_argument("out_dir")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()

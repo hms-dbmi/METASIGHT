@@ -1,17 +1,3 @@
-"""The program interpreter: `run_blend(SPEC, fm_probs, fm_names, cancer_types)` computes a program's predictions.
-
-A program is a SPEC, a description of how to combine the foundation-model (FM) probabilities:
-{"model", "fm_order", "base", <"calib">, <"renorm">}. `base` is a tree of nodes:
-    sim, logitmean, wmean, rankmean, bestfm, blend, lr, poly, rff, routed, mix, protect   (Model_1)
-    sim, rankmean3, wmean3, bestfm, blend, lr3, poly3, rff3, routed, mix, protect          (Model_2)
-`sim` is the mean over the FMs that cover a row; `routed` gives each cancer type its own node; `mix` is a weighted
-mean of two nodes; `lr`, `poly` and `rff` are fitted learners whose numbers are stored in the node.
-calib: Model_1 [t,b] or {"by_cancer":{c:[t,b]},"default":[t,b]}; Model_2 the same per class. renorm (Model_2).
-
-This is the interpreter of the METASIGHT two-stage search, unchanged, so the searches here draw their programs from
-the same grammar. Its `stage1` node type (the output of an earlier program, passed to `run_blend` as `stage1`)
-belongs to that search and is not used here.
-"""
 INTERP_SRC = r'''
 import numpy as np
 from itertools import combinations_with_replacement
@@ -23,7 +9,6 @@ def _logit(p):
 def _sig(x):
     return 1.0 / (1.0 + np.exp(-np.asarray(x, float)))
 def _idxmap(spec_order, fm_names):
-    # position of each spec FM within the runtime fm_names (identity if same order)
     pos = {n: i for i, n in enumerate(list(fm_names))}
     return [pos.get(n, i) for i, n in enumerate(list(spec_order))]
 
@@ -44,13 +29,13 @@ def _bestfm_m1(P, i, fb):
     return np.where(np.isfinite(p), np.clip(p, 0.0, 1.0), fb)
 def _lr_m1(P, coef, b):
     K, N = P.shape
-    X = _logit(np.where(np.isfinite(P), np.clip(P, _EPS, 1 - _EPS), 0.5))  # (K,N), NaN->logit .5
+    X = _logit(np.where(np.isfinite(P), np.clip(P, _EPS, 1 - _EPS), 0.5))
     z = np.asarray(coef, float) @ X + float(b)
     return np.clip(_sig(z), 0.0, 1.0)
 
-def _logits_NK(P):                                  # (K,N) probs -> (N,K) logits, NaN->logit .5
+def _logits_NK(P):
     return _logit(np.where(np.isfinite(P), np.clip(P, _EPS, 1 - _EPS), 0.5)).T
-def _poly_feats(L, degree):                          # (N,K) -> (N,F) no bias (canonical order)
+def _poly_feats(L, degree):
     N, K = L.shape; cols = []
     for d in range(1, int(degree) + 1):
         for combo in combinations_with_replacement(range(K), d):
@@ -67,7 +52,7 @@ def _rff_m1(P, node):
     X = np.cos(Ls @ np.asarray(node["W"], float).T + np.asarray(node["b"], float))
     return np.clip(_sig(X @ np.asarray(node["coef"], float) + float(node["int"])), 0.0, 1.0)
 
-def _rankmean_m1(P):                                 # mean of per-FM ranks (NaN-aware) -> [0,1]
+def _rankmean_m1(P):
     K, N = P.shape; R = np.full((K, N), np.nan)
     for i in range(K):
         v = P[i]; ok = np.isfinite(v); m = int(ok.sum())
@@ -81,13 +66,13 @@ def _rankmean_m1(P):                                 # mean of per-FM ranks (NaN
 
 def _base_m1(node, P, ct, rows=None):
     t = node["t"]
-    if t == "stage1":                               # a Stage 1 candidate, evaluated once on the full input
+    if t == "stage1":
         return np.clip(np.asarray(_S1[int(node["idx"])], float)[rows], 0.0, 1.0)
     if t == "sim": return _sim_m1(P)
     if t == "rankmean": return _rankmean_m1(P)
     if t == "poly": return _poly_m1(P, node)
     if t == "rff": return _rff_m1(P, node)
-    if t == "protect":                               # listed cancers use their best single FM
+    if t == "protect":
         out = np.asarray(_base_m1(node["base"], P, ct, rows), float).copy(); sim = _sim_m1(P)
         for cancer, idx in node["overrides"].items():
             m = (ct == cancer)
@@ -132,7 +117,7 @@ def _wmean3(P, w):
 def _lr3_m2(P, coef, b):
     K, N, _ = P.shape; out = np.zeros((N, 3))
     for c in range(3):
-        Xc = _logit(np.where(np.isfinite(P[:, :, c]), np.clip(P[:, :, c], _EPS, 1 - _EPS), 0.5))  # (K,N)
+        Xc = _logit(np.where(np.isfinite(P[:, :, c]), np.clip(P[:, :, c], _EPS, 1 - _EPS), 0.5))
         out[:, c] = _sig(np.asarray(coef[c], float) @ Xc + float(b[c]))
     return _renorm3(out)
 
@@ -204,7 +189,7 @@ def _cal1(p, tb):
 def _apply_cal_m1(p, cal, ct):
     if cal is None:
         return p
-    if isinstance(cal, dict):                      # per-cancer calibration
+    if isinstance(cal, dict):
         out = np.asarray(p, float).copy(); seen = np.zeros(len(p), bool)
         for c, tb in cal.get("by_cancer", {}).items():
             m = (ct == c); out[m] = _cal1(p[m], tb); seen |= m
@@ -212,7 +197,7 @@ def _apply_cal_m1(p, cal, ct):
         if dft is not None and (~seen).any():
             out[~seen] = _cal1(p[~seen], dft)
         return np.clip(out, 0.0, 1.0)
-    return np.clip(_cal1(p, cal), 0.0, 1.0)        # global [t,b]
+    return np.clip(_cal1(p, cal), 0.0, 1.0)
 def _apply_cal_m2(M, cal, ct):
     if cal is None:
         return M
@@ -235,14 +220,12 @@ def _apply_cal_m2(M, cal, ct):
 
 _S1 = []
 def run_blend(SPEC, fm_probs, fm_names, cancer_types, context=None, stage1=()):
-    # stage1: the Stage 1 candidates, each a precomputed output array or a callable with the
-    # blend contract; a callable is evaluated once, on the full input in the runtime FM order.
     global _S1
     _S1 = [np.asarray(s(fm_probs, list(fm_names), cancer_types, context or {}), float) if callable(s)
            else np.asarray(s, float) for s in stage1]
     P = np.asarray(fm_probs, float)
     order = _idxmap(SPEC.get("fm_order", fm_names), fm_names)
-    P = P[order]                                   # reorder rows to SPEC's fm_order
+    P = P[order]
     ct = np.asarray(cancer_types, dtype=object)
     if SPEC["model"] == "Model_1":
         p = _base_m1(SPEC["base"], P, ct, np.arange(P.shape[1]))

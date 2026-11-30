@@ -1,22 +1,3 @@
-"""Random search and evolutionary search over the METASIGHT program grammar, without an LLM.
-
-Both searches evaluate exactly `budget` distinct candidate programs on a TCGA training cohort, starting from the
-standard ensemble (the mean of the foundation models), and keep the best candidate by the selection rule of
-search/scoring.py.
-
-- random_search: every candidate is drawn independently from the program space (search/space.py).
-- evolutionary_search: a population of MU = 20. The first population is the standard ensemble and 19 random
-  programs. Each generation makes LAMBDA = 20 children: a parent is chosen by tournament (size 3), crossed with a
-  second tournament winner with probability 0.6, and mutated with probability 0.8 (always when it would equal its
-  parent); the best 20 of parents and children form the next population.
-
-Partitions: a TCGA task is searched five times, each time with one fold held out, and the selected program predicts
-the held-out fold; an external task is searched once on the full TCGA cohort of the same model, level and cutoff,
-and the selected program is applied unchanged. The candidate budget is the task's own (config/search_budget.csv).
-
-Every search has its own random stream, set by the task, the training split, the method and the seed, so a search
-gives the same result whenever and in whatever order it is run.
-"""
 from __future__ import annotations
 
 import copy
@@ -35,18 +16,15 @@ from metasightcmp.search.space import Space, canon, crossover, mutate
 MU, LAMBDA, TOURNAMENT = 20, 20, 3
 P_CROSS, P_MUT = 0.6, 0.8
 METHODS = {"random_search": "rs", "evolutionary_search": "ea"}
-_STREAM_SALT = 0xC2B29BEC         # fixed start value of the checksum that keys the random streams
+_STREAM_SALT = 0xC2B29BEC
 
 
 def stream_key(task_id: str, hold: Optional[int], method: str, seed: int) -> int:
-    """The seed of the random stream of one search."""
     parts = (C.split_name(hold), task_id, METHODS[method], str(seed))
     return zlib.crc32("\x1f".join(parts).encode("utf-8"), _STREAM_SALT)
 
 
 def search(sp: Space, method: str, budget: int, rng: np.random.Generator) -> dict:
-    """One search on the training cohort of `sp`. Returns the record of the search; its `best_spec` is the selected
-    program."""
     t0 = time.time()
     seen = {}
     state = {"n": 0, "ok": 0, "best": None, "trace": [], "dups": 0}
@@ -133,13 +111,13 @@ def record_path(out_dir: Path, task_id: str, hold: Optional[int], method: str, s
 
 
 def run_split(task_id: str, hold: Optional[int], methods, seeds, budget: int, out_dir: Path) -> list:
-    """Every search of one task and training split (the methods and seeds given), sharing one program space. A search
-    whose record exists is skipped. Returns the paths of the records."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    T = C.tcga_match(task_id)
+    if T != task_id:
+        raise ValueError(f"{task_id}: searches run on TCGA tasks; this cohort uses the full-cohort search of {T}")
     todo = [(m, s) for m in methods for s in seeds if not record_path(out_dir, task_id, hold, m, s).exists()]
     if todo:
-        T = C.tcga_match(task_id)
         co = C.build_cohort(T, hold)
         if not co.viable:
             raise ValueError(f"{task_id}: no TCGA training cohort ({co.reason})")
@@ -155,16 +133,13 @@ def run_split(task_id: str, hold: Optional[int], methods, seeds, budget: int, ou
 
 
 def predict(task_id: str, method: str, seed: int, out_dir: Path) -> np.ndarray:
-    """Row predictions of the selected program(s) on the task's cohort (cohort order), from the records in `out_dir`:
-    for a TCGA task each fold is predicted by the program selected without it; an external task by the program
-    selected on the full TCGA cohort."""
     co = C.build_cohort(task_id)
     fo = list(co.fm_order)
     P = C.stack(co)
     ct = np.asarray(co.cancer_types, dtype=object)
 
     def spec_of(hold):
-        return json.loads(record_path(out_dir, task_id, hold, method, seed).read_text())["best_spec"]
+        return json.loads(record_path(out_dir, C.tcga_match(task_id), hold, method, seed).read_text())["best_spec"]
 
     if co.dataset != "TCGA":
         return np.asarray(interp.run_blend(spec_of(None), P, fo, ct, None), float)

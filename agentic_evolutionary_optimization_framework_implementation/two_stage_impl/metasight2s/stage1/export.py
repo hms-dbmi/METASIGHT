@@ -1,21 +1,3 @@
-"""Hand the Stage 1 candidates to Stage 2: <run>/stage1_candidates/<TCGA task>/<split>/candidates.json + cand_<i>.py.
-
-Stage 1 runs once per training split of a TCGA task (h0..h4: that fold held out; full: all folds; data/cohorts.py),
-and Stage 2's search on a split uses that split's candidates, so no outcome of the data a program is later applied
-to ever enters its making. External tasks use the `full` split of their TCGA task.
-
-From an OpenEvolve run (`from_openevolve`): the programs of the last checkpoint, without evaluator errors, ranked
-by Stage 1's own score (combined_score, its early-stopping metric), identical code removed, the top k kept. The
-last checkpoint holds the run's end state (stage1/run.py saves it when OpenEvolve does not). For the accounting:
-`stage1_calls`, the answered model calls in the split's call log (stage1/llm_compat.py) with their prompt, cached and
-completion tokens, and `stage1_iterations`, the checkpoint's `last_iteration`. The two can differ: an iteration whose
-reply produced no program leaves no trace in the database. Recorded as locked.
-
-From existing files (`from_existing`, for offline tests): a folder of <task>.py programs (with optional
-<task>.info.json holding the program's id, iteration, generation and metrics), each copied in as candidate 0 of every
-split. These programs were not made by this package from the split's training data, so they are recorded as not
-locked.
-"""
 from __future__ import annotations
 
 import json
