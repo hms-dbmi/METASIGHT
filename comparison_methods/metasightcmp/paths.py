@@ -1,16 +1,9 @@
-"""Where the package reads its inputs and writes its outputs.
-
-    METASIGHTCMP_DATA  input data folder (default: <package>/data); the layout is in DATA_FORMAT.md
-    METASIGHTCMP_RUNS  output root (default: <package>/runs)
-
-The package never writes inside the input data folder; `check_out_dir` enforces it.
-"""
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
-PKG_ROOT = Path(__file__).resolve().parent.parent          # the package folder (comparison_methods/)
+PKG_ROOT = Path(__file__).resolve().parent.parent
 
 
 def data_dir() -> Path:
@@ -30,7 +23,6 @@ def _inside(p: Path, root: Path) -> bool:
 
 
 def check_out_dir(p) -> Path:
-    """Refuse any output location inside the input data folder."""
     p = Path(p).resolve()
     if _inside(p, data_dir()):
         raise ValueError(f"refusing to write inside the input data folder: {p}")

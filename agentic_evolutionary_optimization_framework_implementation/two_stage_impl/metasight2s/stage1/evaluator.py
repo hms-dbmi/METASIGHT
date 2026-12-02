@@ -1,28 +1,3 @@
-"""OpenEvolve entry point: the Stage 1 fitness of an evolved ensemble program.
-
-Reads EVOLVE_TASK_ID, builds the task cohort via metasight2s.data (which reuses the
-vendored metric code for parity), applies the evolved label-free blend,
-and scores it against three reference ensembles (single best FM, ENSEMBLE_Sim, ENSEMBLE_Val) on
-three metrics (AUROC up, across-fold AUROC std down, Brier down), plus a per-cancer floor.
-
-Fitness:
-    best_base_auroc = max(sb, sim, val) auroc
-    min_base_std    = min(sb, sim, val) auroc_std
-    min_base_brier  = min(sb, sim, val) brier
-    m_auroc = evolved_auroc - best_base_auroc          (positive: above the best reference)
-    m_std   = min_base_std  - evolved_std              (non-negative: spread no larger)
-    m_brier = min_base_brier - evolved_brier           (non-negative: Brier no worse)
-    pc_deficit = sum_c max(0, floor[c] - evolved_auc[c])   (zero: no cancer below its floor)
-    combined_score = m_auroc - w_std*max(0,-m_std) - w_brier*max(0,-m_brier) - alpha_pc*pc_deficit
-    strict_pass = m_auroc>0 and m_std>=0 and m_brier>=0 and pc_deficit==0
-
-Env overrides: EVOLVE_W_STD (0.5), EVOLVE_W_BRIER (0.5), EVOLVE_ALPHA_PC (1.0),
-EVOLVE_N_MIN (30 per-cancer sample floor).
-"""
-
-# The evaluation counter is written in the Stage 1 run folder (METASIGHT2S_STAGE1_DIR). Locked design: the cohort is
-# the TCGA training cohort without the fold in METASIGHT2S_HOLDOUT (h0..h4), or the full cohort when it is unset or
-# 'full'.
 from __future__ import annotations
 
 import importlib.util
@@ -34,13 +9,13 @@ import traceback
 from pathlib import Path
 from typing import Dict, Optional
 
-_PROJ_ROOT = Path(__file__).resolve().parent.parent.parent   # two_stage_impl/
+_PROJ_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_PROJ_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJ_ROOT))
 
 import numpy as np
 
-from metasight2s.data import collab_eval as ce
+from metasight2s.data import cohort_builder as cb
 from metasight2s.data.task_registry import get_task
 
 ROOT = _PROJ_ROOT
@@ -97,9 +72,6 @@ def _bump_counter(task_id: str) -> int:
 
 
 def _err(msg: str, start: float, iteration: Optional[int] = None, tb: Optional[str] = None) -> dict:
-    # An error's combined_score is far below any valid program's, so an error is never
-    # selected as best. m_std and m_brier are MAP-Elites features, kept neutral (0.0) so a
-    # single error does not stretch the feature range.
     res = {
         "combined_score": -1.0e9, "m_auroc": -1.0e9, "m_std": 0.0, "m_brier": 0.0,
         "pc_deficit": 1.0, "strict_pass": 0.0, "evolved_auroc": 0.0,
@@ -133,7 +105,6 @@ def evaluate(program_path: str) -> dict:
     except Exception as exc:
         return _err(f"program load: {exc}", start, iteration=iteration, tb=traceback.format_exc())
 
-    # Shape the FM stack for the contract: M1 -> (K,N), M2 -> (K,N,3).
     arr = np.asarray(cohort.arr, dtype=float)
     fm_probs = arr[:, :, 0] if cohort.model == "Model_1" else arr
     context = {
@@ -154,7 +125,7 @@ def evaluate(program_path: str) -> dict:
         return _err(f"blend raised: {exc}", start, iteration=iteration, tb=traceback.format_exc())
 
     try:
-        ev_m, ev_pc = ce.score_blend_with_per_cancer(blended, cohort)
+        ev_m, ev_pc = cb.score_blend_with_per_cancer(blended, cohort)
     except Exception as exc:
         return _err(f"scoring failed: {exc}", start, iteration=iteration, tb=traceback.format_exc())
 
@@ -164,7 +135,6 @@ def evaluate(program_path: str) -> dict:
     if ev_auroc is None or (isinstance(ev_auroc, float) and np.isnan(ev_auroc)):
         return _err("evolved AUROC is NaN", start, iteration=iteration)
 
-    # Baselines.
     b = cohort.baselines
     def _m(method, key):
         v = b.get(method, {}).get(key)
@@ -187,7 +157,6 @@ def evaluate(program_path: str) -> dict:
     m_std = (min_base_std - ev_std_f) if np.isfinite(min_base_std) and np.isfinite(ev_std_f) else 0.0
     m_brier = (min_base_brier - ev_brier_f) if np.isfinite(min_base_brier) and np.isfinite(ev_brier_f) else 0.0
 
-    # Per-cancer hard-floor deficit (cancers with >= N_min samples).
     n_min = _envf("EVOLVE_N_MIN", 30)
     auc_col = _auc_col(cohort.model)
     ev_pc_map = {}

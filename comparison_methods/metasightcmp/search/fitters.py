@@ -1,8 +1,3 @@
-"""Fitting helpers that turn a program's fitted nodes into numbers: the learner fits and the calibration fits.
-
-Every fit uses the rows it is given (the search's TCGA training cohort, or one cancer type of it) with fixed seeds.
-The numbers are stored in the program, which is then applied unchanged to data the search never saw.
-"""
 from __future__ import annotations
 
 import warnings
@@ -58,9 +53,8 @@ def pc_auroc_m2(y, M):
     return float(np.mean(aucs)) if aucs else np.nan
 
 
-# ----------------------------------------------------------------------------- learners, Model_1
 def fit_lr_m1(P, y, Cs=CS):
-    X = _I["_logit"](np.where(np.isfinite(P), np.clip(P, EPS, 1 - EPS), 0.5)).T  # (N,K)
+    X = _I["_logit"](np.where(np.isfinite(P), np.clip(P, EPS, 1 - EPS), 0.5)).T
     yy = y.astype(int)
     if len(set(yy.tolist())) < 2:
         return None
@@ -117,7 +111,6 @@ def fit_rff_m1(P, y, cfgs=RFF_CFG, seed=0, C=1.0):
     return best[0] if best else None
 
 
-# ----------------------------------------------------------------------------- learners, Model_2
 def fit_lr3_m2(P, y, C=1.0):
     yy = y.astype(int)
     coef, b = [], []
@@ -168,9 +161,7 @@ def fit_rff3_m2(P, y, dim=128, gamma=1.0, seed=0, C=1.0):
     return {"t": "rff3", "mean": means, "std": stds, "W": Ws, "b": bs, "coef": coef, "int": inter}
 
 
-# ----------------------------------------------------------------------------- calibration
 def fit_calibration(p, y):
-    """(t, b) for p -> sigmoid(t*logit(p)+b) minimizing the Brier score on the training rows, over a grid."""
     m = np.isfinite(p)
     lg = _logit(p[m]); yy = y[m]
     best = (1.0, 0.0, 1e9)
@@ -186,7 +177,6 @@ def fit_calibration(p, y):
 
 
 def calib_global(blend, y, model):
-    """Global monotone calibration of a base output. Returns (calib, renorm)."""
     if model == "Model_1":
         t, b = fit_calibration(np.asarray(blend, float).reshape(-1), y.astype(float))
         return [float(t), float(b)], None
@@ -198,7 +188,6 @@ def calib_global(blend, y, model):
 
 
 def calib_per_cancer(base, y, ct, model):
-    """Per-cancer calibration with a global default for small cancers."""
     ctv = np.asarray(ct, dtype=object)
     if model == "Model_1":
         gt, gb = fit_calibration(base.reshape(-1), y.astype(float)); by = {}

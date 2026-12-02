@@ -1,20 +1,3 @@
-"""The six supervised stacking methods.
-
-Every method has the same interface:
-
-    m = make(name, seed, **configuration)
-    m.fit(X, y, n_classes)
-    P = m.predict_proba(X)          # (N, n_classes), rows sum to 1
-
-Two families:
-  feature stackers  ridge, elasticnet, logistic, gbm: a classifier on a design matrix built from the foundation-model
-                    (FM) probabilities (stacking/fit.py builds it).
-  weight stackers   nnls, bma: a convex combination of the FMs' predictive distributions; `fit` and `predict_proba`
-                    take the (K, N, C) FM stack.
-
-GRIDS holds each method's hyperparameter grid. stacking/fit.py draws a fixed number of configurations from it and
-selects among them by inner cross-validation on the training data.
-"""
 from __future__ import annotations
 
 import os
@@ -22,9 +5,6 @@ import warnings
 
 import numpy as np
 
-# Some BLAS builds raise RuntimeWarnings (divide by zero, overflow, invalid value) inside scikit-learn although every
-# value is finite. They are silenced unless METASIGHTCMP_SHOW_WARNINGS=1. A prediction that is not finite is an error
-# (stacking/fit.py checks every output).
 if os.environ.get("METASIGHTCMP_SHOW_WARNINGS", "") != "1":
     warnings.filterwarnings("ignore", category=RuntimeWarning)
     np.seterr(all="ignore")
@@ -33,7 +13,7 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
 
 EPS = 1e-6
-DEFAULT_BUDGET = 300              # configurations per method and training set
+DEFAULT_BUDGET = 300
 
 
 def _norm(P: np.ndarray) -> np.ndarray:
@@ -42,17 +22,13 @@ def _norm(P: np.ndarray) -> np.ndarray:
 
 
 def _align_columns(P: np.ndarray, classes: np.ndarray, n_classes: int) -> np.ndarray:
-    """scikit-learn drops a class that the training data lack; put it back with a probability near 0."""
     out = np.full((P.shape[0], n_classes), EPS, dtype=float)
     for j, c in enumerate(classes):
         out[:, int(c)] = P[:, j]
     return _norm(out)
 
 
-# --------------------------------------------------------------------------- feature stackers
 class _SkStacker:
-    """A scikit-learn classifier. `needs_imputation` says whether the design matrix must have its missing entries
-    filled (histogram gradient boosting takes NaN as it is)."""
 
     needs_imputation = True
 
@@ -63,7 +39,7 @@ class _SkStacker:
     def fit(self, X, y, n_classes):
         self.n_classes_ = n_classes
         y = np.asarray(y).astype(int)
-        if len(np.unique(y)) < 2:          # training data with one class
+        if len(np.unique(y)) < 2:
             self.degenerate_ = int(np.unique(y)[0])
             return self
         self.est.fit(np.asarray(X, dtype=float), y)
@@ -89,14 +65,11 @@ def _elasticnet(seed, C=1.0, l1_ratio=0.5):
                                          solver="saga", max_iter=8000, random_state=seed), seed)
 
 
-def _logistic(seed, C=1e6):
-    # Unpenalized logistic stacking; the very large C keeps lbfgs stable.
-    return _SkStacker(LogisticRegression(penalty="l2", C=C, solver="lbfgs",
-                                         max_iter=8000, random_state=seed), seed)
+def _logistic(seed):
+    return _SkStacker(LogisticRegression(penalty=None, solver="lbfgs", max_iter=8000, random_state=seed), seed)
 
 
 def _gbm(seed, max_depth=3, learning_rate=0.05, max_iter=200, min_samples_leaf=20, l2=0.0):
-    # Early stopping on an internal split of the training data, so max_iter is an upper bound.
     m = _SkStacker(HistGradientBoostingClassifier(
         max_depth=max_depth, learning_rate=learning_rate, max_iter=max_iter,
         min_samples_leaf=min_samples_leaf, l2_regularization=l2,
@@ -106,12 +79,7 @@ def _gbm(seed, max_depth=3, learning_rate=0.05, max_iter=200, min_samples_leaf=2
     return m
 
 
-# --------------------------------------------------------------------------- weight stackers
 class _WeightStacker:
-    """A convex combination of the FMs' predictive distributions.
-
-    fit(stack, y, n_classes) with stack (K, N, C). NaN means that FM k does not cover unit i; the weights are
-    renormalized per unit over the FMs that cover it."""
 
     needs_imputation = False
     kind = "weight"
@@ -122,12 +90,12 @@ class _WeightStacker:
     @staticmethod
     def _stack_to_probs(stack, n_classes):
         S = np.asarray(stack, dtype=float)
-        if S.shape[-1] == 1:                                   # Model_1 -> (K, N, 2)
+        if S.shape[-1] == 1:
             S = np.stack([1.0 - S[:, :, 0], S[:, :, 0]], axis=-1)
         return np.clip(S, EPS, 1.0)
 
     def _blend(self, S, w):
-        cov = ~np.isnan(S[:, :, 0])                            # (K, N)
+        cov = ~np.isnan(S[:, :, 0])
         W = np.where(cov, w[:, None], 0.0)
         den = W.sum(axis=0, keepdims=True)
         W = np.divide(W, den, out=np.zeros_like(W), where=den > 0)
@@ -143,7 +111,6 @@ class _WeightStacker:
 
 
 class NNLS(_WeightStacker):
-    """Nonnegative weights on the simplex that minimize the log loss on the training data."""
 
     def fit(self, stack, y, n_classes):
         self.n_classes_ = n_classes
@@ -166,8 +133,6 @@ class NNLS(_WeightStacker):
 
 
 class PseudoBMA(_WeightStacker):
-    """Pseudo Bayesian model averaging (Yao et al. 2018): w_k proportional to exp(tau * elpd_k), where elpd_k is
-    FM k's summed log predictive density on the training data. tau = 1 is the standard form."""
 
     def __init__(self, seed, tau=1.0):
         super().__init__(seed)
@@ -186,19 +151,18 @@ class PseudoBMA(_WeightStacker):
         return self
 
 
-# --------------------------------------------------------------------------- grids and factory
 GRIDS = {
     "ridge":      {"C": list(np.logspace(-4, 4, 81))},
     "elasticnet": {"C": list(np.logspace(-4, 4, 33)),
                    "l1_ratio": [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0]},
-    "logistic":   {"C": [1e6]},                       # one configuration
+    "logistic":   {},
     "gbm":        {"max_depth": [2, 3, 4, 6, None],
                    "learning_rate": [0.01, 0.03, 0.05, 0.1, 0.2],
                    "max_iter": [100, 200, 400],
                    "min_samples_leaf": [5, 10, 20, 50],
                    "l2_regularization": [0.0, 0.1, 1.0]},
-    "nnls":       {},                                  # one configuration
-    "bma":        {"tau": [1.0]},                      # one configuration
+    "nnls":       {},
+    "bma":        {"tau": [1.0]},
 }
 
 WEIGHT_FAMILIES = {"nnls", "bma"}

@@ -1,37 +1,3 @@
-"""Scores and tests from patient-level prediction files.
-
-    python -m metasightcmp.evaluate --predictions <dir> [<dir> ...] --reference <dir> --out <dir>
-
---predictions  folders with patient-level files of the comparison methods, `<task>__<method>[__s<seed>].csv`
-               (written by metasightcmp.run under <out>/predictions/patient_level)
---reference    folder with the patient-level files of the method they are compared with, `<task>.csv` in the same
-               layout and row order (METASIGHT's predictions)
---reference-method  instead of --reference: a method among --predictions to compare the others with, `name` or
-               `name:seed` (for example standard_ensemble)
-
-Score of a task: the AUROC pooled over all patients of the task (all cancer types and, for TCGA, all validation
-folds), with one prediction per patient; the Brier score is pooled the same way. Model_2: macro one-vs-rest AUROC
-and Brier over the classes present, each class column scored as it is. Patients without a prediction from either
-side are left out of a comparison.
-
-Tasks: a task enters the comparison when its smallest outcome class has at least --min-events patients (default 5)
-in the reference file; the other tasks are listed in tasks_not_compared.csv.
-
-Seeds: a method run with several seeds is reported at the seed most favorable to it, the seed with the smallest
-difference (reference minus method) in AUROC. Results are not pooled over seeds.
-
-Tests, within a task, on the same patients:
-  AUROC  two-sided paired DeLong test of the difference, with its 95% confidence interval. Model_2: the DeLong
-         structural components of the one-vs-rest AUROCs are averaged over the classes present, so the variance of
-         the macro AUROC difference includes the covariance between classes.
-  Brier  two-sided paired permutation test (default 10,000 permutations): the two predictions of each patient are
-         swapped at random and the difference of the pooled Brier scores recomputed.
-Benjamini-Hochberg q across tasks within a method. Every permutation test is seeded from the task name and the
-reported seed, so a rerun gives the same numbers.
-
-Outputs in --out: per_task_all_seeds.csv, per_task.csv (each method at its reported seed, with the tests),
-summary_auroc.csv, summary_brier.csv, tasks_not_compared.csv.
-"""
 from __future__ import annotations
 
 import argparse
@@ -45,6 +11,7 @@ from scipy.stats import norm, rankdata
 from sklearn.metrics import roc_auc_score
 
 PERM_SEED = 20260915
+N_BOOT = 2000
 PROB = {1: ["pred_prob_metastasis"], 3: ["pred_prob_class0", "pred_prob_class1", "pred_prob_class2"]}
 _NAME = re.compile(r"^(?P<task>M[12]_.+?)__(?P<method>.+?)(?:__s(?P<seed>\d+))?\.csv$")
 
@@ -53,15 +20,11 @@ def _stable(*parts) -> int:
     return zlib.crc32("\x1f".join(str(x) for x in parts).encode("utf-8"))
 
 
-# --------------------------------------------------------------------------- point estimates
 def _auroc_classes(y):
-    """Classes scored one-vs-rest: every class present with at least one patient outside it."""
     return [c for c in np.unique(y) if 0 < (y == c).sum() < len(y)]
 
 
 def auroc(y, p):
-    """AUROC; for three classes the mean of the one-vs-rest AUROCs of the classes present, each class column scored
-    as it is (rows are not renormalized)."""
     y = np.asarray(y).astype(int)
     if len(np.unique(y)) < 2:
         return np.nan
@@ -72,8 +35,6 @@ def auroc(y, p):
 
 
 def brier_per_patient(y, p):
-    """Per-patient Brier loss; for three classes the mean over the classes present of the one-vs-rest squared
-    errors, so that its mean over patients is the macro Brier score."""
     y = np.asarray(y).astype(int)
     if p.ndim == 1:
         return (np.clip(p, 0, 1) - y) ** 2
@@ -82,16 +43,10 @@ def brier_per_patient(y, p):
 
 
 def brier(y, p):
-    """Brier score; for three classes the mean of the one-vs-rest Brier scores of the classes present."""
     return float(np.mean(brier_per_patient(y, p)))
 
 
-# --------------------------------------------------------------------------- DeLong
 def _delong_influence(pos, s):
-    """(AUROC, per-patient DeLong components) of scores `s` for the binary labels `pos`.
-
-    The components are scaled so that, for one AUROC, the sum of their squares is the DeLong variance
-    S10 / m + S01 / n (DeLong et al. 1988; midrank computation of Sun and Xu 2014)."""
     pos = np.asarray(pos, bool)
     x, z = s[pos], s[~pos]
     m, n = len(x), len(z)
@@ -106,8 +61,6 @@ def _delong_influence(pos, s):
 
 
 def delong_paired(y, ref, cmp):
-    """Paired DeLong test of AUROC(ref) - AUROC(cmp) on the same patients: (difference, 95% CI low, high, p).
-    Model_2: macro one-vs-rest AUROC over the classes present."""
     y = np.asarray(y).astype(int)
     if ref.ndim == 1:
         cols = [(y == 1, ref, cmp)]
@@ -129,23 +82,72 @@ def delong_paired(y, ref, cmp):
     return d, d - 1.959964 * se, d + 1.959964 * se, float(2 * norm.sf(abs(d) / se))
 
 
-# --------------------------------------------------------------------------- permutation
-def permutation_brier(y, ref, cmp, n_perm, rng, chunk=1000):
-    """Paired permutation test of Brier(ref) - Brier(cmp): (difference, p). The pooled Brier score is a mean of
-    per-patient losses, so swapping the two predictions of a patient flips the sign of its loss difference."""
-    diff = brier_per_patient(y, ref) - brier_per_patient(y, cmp)
-    obs = float(diff.mean())
+def _rank_auc(pos, s):
+    r = rankdata(s, axis=1)
+    pos = np.broadcast_to(pos, s.shape)
+    m = pos.sum(axis=1).astype(float)
+    n = s.shape[1] - m
+    with np.errstate(invalid="ignore", divide="ignore"):
+        a = ((r * pos).sum(axis=1) - m * (m + 1) / 2) / (m * n)
+    a[(m == 0) | (n == 0)] = np.nan
+    return a
+
+
+def _auroc_rows(y, p):
+    if p.ndim == 2:
+        return _rank_auc(y == 1, p)
+    vals = np.stack([_rank_auc(y == c, p[:, :, c]) for c in range(p.shape[2])])
+    ok = np.isfinite(vals)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(ok, vals, 0.0).sum(axis=0) / ok.sum(axis=0)
+
+
+def _chunk(n_patients, cols, total):
+    return max(1, min(total, int(2_000_000 // max(1, n_patients * cols))))
+
+
+def permutation_auroc(y, ref, cmp, n_perm, rng):
+    y = np.asarray(y).astype(int)
+    obs = auroc(y, ref) - auroc(y, cmp)
     hits, done = 0, 0
+    step = _chunk(len(y), 1 if ref.ndim == 1 else ref.shape[1], n_perm)
     while done < n_perm:
-        b = min(chunk, n_perm - done)
-        signs = rng.choice((-1.0, 1.0), size=(b, len(diff)))
-        hits += int((np.abs(signs @ diff / len(diff)) >= abs(obs) - 1e-15).sum())
+        b = min(step, n_perm - done)
+        swap = rng.random((b, len(y))) < 0.5
+        if ref.ndim == 2:
+            swap = swap[:, :, None]
+        d = _auroc_rows(y, np.where(swap, cmp, ref)) - _auroc_rows(y, np.where(swap, ref, cmp))
+        hits += int((np.abs(d) >= abs(obs) - 1e-12).sum())
         done += b
     return obs, (hits + 1) / (n_perm + 1)
 
 
+def bootstrap(y, ref, cmp, n_boot, rng):
+    y = np.asarray(y).astype(int)
+    lr, lc = brier_per_patient(y, ref), brier_per_patient(y, cmp)
+    ar, ac, br, bc = [], [], [], []
+    done = 0
+    step = _chunk(len(y), 1 if ref.ndim == 1 else ref.shape[1], n_boot)
+    while done < n_boot:
+        b = min(step, n_boot - done)
+        idx = rng.integers(0, len(y), size=(b, len(y)))
+        yb = y[idx]
+        ar.append(_auroc_rows(yb, ref[idx])); ac.append(_auroc_rows(yb, cmp[idx]))
+        br.append(lr[idx].mean(axis=1)); bc.append(lc[idx].mean(axis=1))
+        done += b
+    ar, ac, br, bc = (np.concatenate(v) for v in (ar, ac, br, bc))
+
+    def ci(v):
+        v = v[np.isfinite(v)]
+        return (float(np.percentile(v, 2.5)), float(np.percentile(v, 97.5))) if len(v) else (np.nan, np.nan)
+
+    d = br - bc
+    p = min(1.0, 2.0 * (min(int((d <= 0).sum()), int((d >= 0).sum())) + 1) / (n_boot + 1))
+    return {"reference_auroc_ci": ci(ar), "method_auroc_ci": ci(ac), "d_auroc_ci": ci(ar - ac),
+            "reference_brier_ci": ci(br), "method_brier_ci": ci(bc), "d_brier_ci": ci(d), "brier_p": float(p)}
+
+
 def bh_fdr(p):
-    """Benjamini-Hochberg adjusted p-values."""
     p = np.asarray(p, dtype=float)
     ok = np.isfinite(p)
     q = np.full(p.shape, np.nan)
@@ -163,9 +165,7 @@ def bh_fdr(p):
     return q
 
 
-# --------------------------------------------------------------------------- files
 def read_patient_file(path):
-    """(ids, y, cancer, predictions) of a patient-level file; predictions (N,) or (N, 3)."""
     d = pd.read_csv(path, float_precision="round_trip", dtype={"patient_id": str, "slide_id": str, "case_id": str})
     idc = d.columns[0]
     cols = PROB[1] if PROB[1][0] in d.columns else PROB[3]
@@ -175,7 +175,6 @@ def read_patient_file(path):
 
 
 def find_predictions(folders):
-    """{(task, method): {seed or None: path}} over the given folders."""
     out = {}
     for folder in folders:
         for f in sorted(Path(folder).glob("*.csv")):
@@ -192,10 +191,7 @@ def _finite(p):
 
 
 def compare(predictions, reference=None, min_events=5, n_perm=10000, perm_seed=PERM_SEED,
-            reference_method=None):
-    """Compare every method found in `predictions` with the reference: the folder `reference` (`<task>.csv`), or the
-    method `reference_method` (`name` or `name:seed`) among the predictions. Returns (all seeds, per task, summary
-    AUROC, summary Brier, tasks not compared)."""
+            reference_method=None, report_seed=0, n_boot=N_BOOT):
     found = find_predictions(predictions)
     ref_files = {}
     if reference_method is not None:
@@ -241,24 +237,40 @@ def compare(predictions, reference=None, min_events=5, n_perm=10000, perm_seed=P
                            reference_auroc=ra, method_auroc=ca, d_auroc=ra - ca,
                            reference_brier=rb, method_brier=cb, d_brier=rb - cb)
                 all_rows.append(row)
-                if best is None or row["d_auroc"] < best[0]["d_auroc"]:
+                if s is None or (report_seed == "best" and (best is None or row["d_auroc"] < best[0]["d_auroc"])) \
+                        or (report_seed != "best" and s == int(report_seed)):
                     best = (row, yk, rk, ck, seeds.index(s))
             if best is None:
+                skipped.append(dict(task_id=t, reason=f"{meth}: no file to report for seed {report_seed}"))
                 continue
             row, yk, rk, ck, pos = best
-            _d, lo, hi, p = delong_paired(yk, rk, ck)
             rng = np.random.default_rng(perm_seed + 1000 * pos + _stable(t) % 997)
-            _db, bp = permutation_brier(yk, rk, ck, n_perm, rng)
-            prim.append(dict(row, n_seeds=len(seeds), auroc_ci_lo=lo, auroc_ci_hi=hi, auroc_p_delong=p,
-                             brier_p_permutation=bp))
+            bs = bootstrap(yk, rk, ck, n_boot, rng)
+            if rk.ndim == 1:
+                _d, lo, hi, p = delong_paired(yk, rk, ck)
+                test = "DeLong"
+            else:
+                _d, p = permutation_auroc(yk, rk, ck, n_perm, rng)
+                lo, hi = bs["d_auroc_ci"]
+                test = "permutation"
+            prim.append(dict(row, n_seeds=len(seeds),
+                             reference_auroc_ci_lo=bs["reference_auroc_ci"][0],
+                             reference_auroc_ci_hi=bs["reference_auroc_ci"][1],
+                             method_auroc_ci_lo=bs["method_auroc_ci"][0], method_auroc_ci_hi=bs["method_auroc_ci"][1],
+                             reference_brier_ci_lo=bs["reference_brier_ci"][0],
+                             reference_brier_ci_hi=bs["reference_brier_ci"][1],
+                             method_brier_ci_lo=bs["method_brier_ci"][0], method_brier_ci_hi=bs["method_brier_ci"][1],
+                             auroc_ci_lo=lo, auroc_ci_hi=hi, auroc_test=test, auroc_p=p,
+                             brier_ci_lo=bs["d_brier_ci"][0], brier_ci_hi=bs["d_brier_ci"][1],
+                             brier_test="bootstrap", brier_p=bs["brier_p"]))
     al, pr, sk = pd.DataFrame(all_rows), pd.DataFrame(prim), pd.DataFrame(skipped, columns=["task_id", "reason"])
     sa, sb = [], []
     if len(pr):
         pr["auroc_q"] = np.nan
         pr["brier_q"] = np.nan
         for meth, g in pr.groupby("method", sort=False):
-            pr.loc[g.index, "auroc_q"] = bh_fdr(g.auroc_p_delong.to_numpy())
-            pr.loc[g.index, "brier_q"] = bh_fdr(g.brier_p_permutation.to_numpy())
+            pr.loc[g.index, "auroc_q"] = bh_fdr(g.auroc_p.to_numpy())
+            pr.loc[g.index, "brier_q"] = bh_fdr(g.brier_p.to_numpy())
         for meth in methods:
             g = pr[pr.method == meth]
             if not len(g):
@@ -285,11 +297,14 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--min-events", type=int, default=5)
     ap.add_argument("--n-perm", type=int, default=10000)
+    ap.add_argument("--n-boot", type=int, default=N_BOOT)
+    ap.add_argument("--seed", default="0", help="reported seed of a method run with several: a number, or 'best'")
     a = ap.parse_args(argv)
     if (a.reference is None) == (a.reference_method is None):
         raise SystemExit("give exactly one of --reference and --reference-method")
     al, pr, sa, sb, sk = compare(a.predictions, a.reference, a.min_events, a.n_perm,
-                                 reference_method=a.reference_method)
+                                 reference_method=a.reference_method,
+                                 report_seed="best" if a.seed == "best" else int(a.seed), n_boot=a.n_boot)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     al.to_csv(out / "per_task_all_seeds.csv", index=False)
@@ -299,8 +314,10 @@ def main(argv=None):
     sk.to_csv(out / "tasks_not_compared.csv", index=False)
     pd.set_option("display.width", 220)
     if len(sa):
-        print("AUROC, pooled (reference minus method; paired DeLong)"); print(sa.round(4).to_string(index=False))
-        print("\nBrier, pooled (reference minus method; paired permutation)"); print(sb.round(4).to_string(index=False))
+        print("AUROC, pooled (reference minus method; paired DeLong for metastasis status, paired permutation for "
+              "trajectory)")
+        print(sa.round(4).to_string(index=False))
+        print("\nBrier, pooled (reference minus method; paired bootstrap)"); print(sb.round(4).to_string(index=False))
     print(f"\n{pr.task_id.nunique() if len(pr) else 0} tasks compared, {len(sk)} not compared; tables in {out}")
 
 

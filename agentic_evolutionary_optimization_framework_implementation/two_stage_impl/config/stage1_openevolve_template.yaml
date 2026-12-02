@@ -1,4 +1,4 @@
-max_iterations: 100            # replaced per run by stage1/render.py: stage1_max_iterations of config/stage2_budget.csv
+max_iterations: 100
 checkpoint_interval: 10
 log_level: "INFO"
 diff_based_evolution: true

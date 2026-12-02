@@ -1,6 +1,3 @@
-"""Scoring and selection during a search: the evaluation of a candidate program on the training cohort, and the
-selection rule.
-"""
 from __future__ import annotations
 
 import contextlib
@@ -10,12 +7,11 @@ import numpy as np
 from metasightcmp.data import cohort_builder as cb
 from metasightcmp.data import metrics as M
 
-SEARCH_BOOTSTRAP = 100            # bootstrap resamples for a cohort without folds while candidates are scored
+SEARCH_BOOTSTRAP = 100
 
 
 @contextlib.contextmanager
 def bootstrap_size(n: int):
-    """Set the number of bootstrap resamples used for the AUROC spread of a cohort without folds."""
     old = M.N_BOOTSTRAP
     M.N_BOOTSTRAP = int(n)
     try:
@@ -42,10 +38,6 @@ def _margins(co, ev_auroc, ev_std, ev_brier):
 
 
 def evaluate(co, blended, n_min: float = 30.0) -> dict:
-    """Evaluation of a candidate's predictions on cohort `co`: pooled AUROC, across-fold std and Brier; the margins
-    of each over the best of the three reference ensembles of the cohort (single best FM, standard ensemble,
-    validation-weighted ensemble); and the per-cancer floor deficit, the summed shortfall below the best single FM
-    over the cancer types with at least `n_min` rows."""
     m, pc = cb.score_blend_with_per_cancer(blended, co)
     auc_col = "auroc" if co.model == "Model_1" else "auroc_macro"
     ev_auroc = m.get("auroc_macro"); ev_std = m.get("auroc_std"); ev_brier = m.get("brier_macro")
@@ -72,8 +64,6 @@ def evaluate(co, blended, n_min: float = 30.0) -> dict:
 
 
 def obj_key(r: dict):
-    """Selection rule (higher is better): all three margins and every per-cancer floor met, then zero floor deficit,
-    then the smallest margin, then the sum of the margins."""
     if not r.get("ok"):
         return (-1, -1, -1e9, -1e9)
     return (int(r["strict"]), int(r["pc_deficit"] == 0.0),

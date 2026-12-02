@@ -1,30 +1,3 @@
-"""The Stage 2 proposal language: what the model writes, how it is checked, and how it becomes a SPEC.
-
-A proposal is a small JSON recipe. The model chooses the structure and the hyperparameters; it never writes a
-fitted number. The compiler fits every learner and calibration on the search's TCGA training cohort (fixed seeds,
-stage2/fitters.py), so a proposal maps to exactly one SPEC and the emitted program is
-label-free. A proposal that fails a check is a failed candidate: it uses its budget slot and is recorded.
-
-    proposal = {"base": node, "calibration": "none" | "global" | "per_cancer", "note": "<one sentence>"}
-
-    node (op and fields)                                   Model_1 SPEC node    Model_2 SPEC node
-    {"op":"mean"}                                          sim                  sim
-    {"op":"logit_mean"}                                    logitmean            (not available)
-    {"op":"rank_mean"}                                     rankmean             rankmean3
-    {"op":"weighted_mean","weights":{FM: w}|"fm_auroc"|"caruana"}   wmean       wmean3
-    {"op":"fm","name":FM}                                  bestfm               bestfm
-    {"op":"fm_blend","name":FM,"lam":l}                    blend                blend
-    {"op":"logistic","C":c}                                lr (fitted)          lr3 (fitted)
-    {"op":"poly_logistic","degree":2|3,"C":c}              poly (fitted)        poly3 (fitted)
-    {"op":"rff_logistic","dim":64|128|256,"gamma":g,"C":c} rff (fitted)         rff3 (fitted)
-    {"op":"stage1","index":i}                              stage1               stage1
-    {"op":"mix","a":node,"b":node,"weight_a":g}            mix                  mix
-    {"op":"route","cells":{cancer: node},"default":node}   routed               routed
-    {"op":"auto_route","families":[...],"enforce_floor":b} routed (fitted)      routed (fitted)
-    {"op":"protect_floors","base":node}                    protect              protect
-
-Fitted nodes inside a route cell are fitted on that cancer's rows only.
-"""
 from __future__ import annotations
 
 import json
@@ -40,7 +13,7 @@ LIMITS = {"max_depth": 6, "max_nodes": 40, "max_fitted": 8}
 RANGES = {"C": (1e-3, 1e3), "gamma": (0.05, 5.0)}
 DEGREES = (2, 3)
 DIMS = (64, 128, 256)
-MIN_ROWS = {"logistic": 12, "poly_logistic": 40, "rff_logistic": 40}   # Model_1; Model_2 logistic needs 18
+MIN_ROWS = {"logistic": 12, "poly_logistic": 40, "rff_logistic": 40}
 CALIBRATIONS = ("none", "global", "per_cancer")
 FITTED_OPS = ("logistic", "poly_logistic", "rff_logistic", "auto_route")
 OPS = ("mean", "logit_mean", "rank_mean", "weighted_mean", "fm", "fm_blend", "logistic", "poly_logistic",
@@ -53,20 +26,20 @@ class ProposalError(ValueError):
 
 @dataclass
 class CompileContext:
-    model: str                      # "Model_1" | "Model_2"
-    P: np.ndarray                   # (K,N) or (K,N,3), SPEC fm_order
-    y: np.ndarray                   # (N,)
-    ct: np.ndarray                  # (N,) cancer types
-    fo: List[str]                   # fm_order
+    model: str
+    P: np.ndarray
+    y: np.ndarray
+    ct: np.ndarray
+    fo: List[str]
     floors: Dict[str, float]
     best_fm: Dict[str, str]
     fm_auroc: Dict[str, float]
-    caruana: Optional[List[float]]  # Caruana weights in fm_order (ENSEMBLE_Val), when available
-    stage1: List[np.ndarray] = field(default_factory=list)   # Stage 1 candidate outputs on the full cohort
+    caruana: Optional[List[float]]
+    seed: int = 0
+    stage1: List[np.ndarray] = field(default_factory=list)
 
 
 def canonical(prop: dict) -> str:
-    """Key used to detect a repeated proposal (the note is ignored)."""
     return json.dumps({k: v for k, v in prop.items() if k != "note"}, sort_keys=True)
 
 
@@ -176,7 +149,6 @@ class _Compiler:
                 raise ProposalError("protect_floors: no cancer here has a floor of 1.0 with at least 30 samples")
             return {"t": "protect", "base": base, "overrides": ov}
 
-        # learners: fitted on the rows in scope
         if len(set(y.astype(int).tolist())) < 2:
             raise ProposalError(f"{op}: only one outcome class in scope")
         C = _num(n, "C", *RANGES["C"])
@@ -195,15 +167,14 @@ class _Compiler:
             if dim not in DIMS:
                 raise ProposalError(f"rff_logistic: dim must be one of {DIMS}")
             gamma = _num(n, "gamma", *RANGES["gamma"])
-            node = (F.fit_rff_m1(P, y, cfgs=((dim, gamma),), seed=0, C=C) if m1
-                    else F.fit_rff3_m2(P, y, dim=dim, gamma=gamma, seed=0, C=C))
+            node = (F.fit_rff_m1(P, y, cfgs=((dim, gamma),), seed=self.c.seed, C=C) if m1
+                    else F.fit_rff3_m2(P, y, dim=dim, gamma=gamma, seed=self.c.seed, C=C))
         if node is None:
             raise ProposalError(f"{op}: fit failed")
         return node
 
 
 def compile_proposal(prop: dict, ctx: CompileContext) -> dict:
-    """Check a proposal and turn it into a SPEC (fitting every learner and calibration)."""
     if not isinstance(prop, dict) or "base" not in prop:
         raise ProposalError("a proposal must be an object with 'base'")
     cal = prop.get("calibration", "none")

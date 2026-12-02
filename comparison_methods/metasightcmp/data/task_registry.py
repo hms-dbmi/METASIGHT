@@ -1,11 +1,3 @@
-"""The tasks, read from <data>/tasks.csv (columns task_id, dataset, model, level, cutoff).
-
-task_id is derived from the other columns and checked:
-  Model_1: f"M1_{dataset}_{level}"
-  Model_2: f"M2_{dataset}_{level}_cutoff{int(cutoff)}"
-
-Foundation models per task: patch level CHIEF, GIGAPATH, KEEP, MUSK; slide level CHIEF, GIGAPATH.
-"""
 from __future__ import annotations
 
 import argparse
@@ -28,9 +20,9 @@ def fms_for(model: str, level: str) -> List[str]:
 class TaskSpec:
     task_id: str
     dataset: str
-    model: str            # "Model_1" | "Model_2"
-    level: str            # "patch" | "slide"
-    cutoff: Optional[int]  # None for Model_1, else 365/730/1095
+    model: str
+    level: str
+    cutoff: Optional[int]
     foundation_models: tuple
 
     @property

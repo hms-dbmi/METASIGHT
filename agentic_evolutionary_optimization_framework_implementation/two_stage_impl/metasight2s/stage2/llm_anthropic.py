@@ -1,19 +1,3 @@
-"""Stage 2 proposals from Claude, through the `anthropic` SDK (Messages API).
-
-Loaded only through llm.make_model, which refuses unless API calls are explicitly enabled.
-
-Key: METASIGHT2S_ANTHROPIC_API_KEY when set, otherwise the SDK's own resolution (ANTHROPIC_API_KEY or an
-`ant auth login` profile). Use the package's own name in environments where ANTHROPIC_API_KEY is reserved.
-
-Default model: Claude Opus 5.5; `--model` selects another Claude model (for example claude-haiku-5-5 for a low-cost
-pipeline check). Thinking is adaptive and always on for both models, so no `thinking` parameter is sent;
-its depth is set by `effort`, given explicitly because both models default to `medium`. No temperature or other
-sampling parameter is sent (both models reject them). The system prompt is cached, and so is the task description
-as the first user block. Server-side refusal fallback is on (`fallbacks: "default"`, beta
-server-side-fallback-2026-07-01): a request the model declines is rerun on a fallback model inside the same call.
-Claude Haiku models have no such fallback, so it is turned off for them whatever the setting. `model_served` in the
-call log records which model answered, and a refusal is logged as an empty reply.
-"""
 from __future__ import annotations
 
 import os
@@ -24,7 +8,7 @@ import anthropic
 from metasight2s.stage2.llm import Reply
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
-NO_FALLBACK_PREFIXES = ("claude-haiku",)       # no server-side refusal fallback for these models
+NO_FALLBACK_PREFIXES = ("claude-haiku",)
 KEY_ENV = "METASIGHT2S_ANTHROPIC_API_KEY"
 
 
@@ -36,7 +20,7 @@ class ClaudeModel:
     name = "anthropic"
 
     def __init__(self, model: str = "claude-opus-5-5", max_tokens: int = 16000, effort: str = "high",
-                 timeout: float = 600.0, max_retries: int = 8, fallbacks: bool = True):
+                 timeout: float = 600.0, max_retries: int = 8, fallbacks: bool = False):
         self.model = model
         self.max_tokens = int(max_tokens)
         self.effort = effort

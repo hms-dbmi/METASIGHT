@@ -1,10 +1,3 @@
-"""Stage 1 per-task inputs for OpenEvolve: the initial program with the task context filled in, and the config
-with the system message.
-
-The OpenEvolve settings come from config/stage1_openevolve_template.yaml (model gpt-6-luna), the program contract
-and the fitness are those of the Stage 1 evaluator (metasight2s/stage1/evaluator.py), and the task facts come from
-the same cohort the evaluator scores.
-"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -30,9 +23,14 @@ def task_context(co) -> str:
     base = "; ".join(f"{b} {_f(co.baselines.get(b, {}).get('auroc_macro'))}"
                      for b in ("single_best", "ENSEMBLE_Sim", "ENSEMBLE_Val"))
     ctv = list(co.cancer_types)
+    outcomes = ", ".join(f"{k} {v}" for k, v in scoring.outcome_counts(co).items())
+    coverage = ", ".join(f"{k} {v}" for k, v in scoring.fm_coverage(co).items())
     lines = [f"Task {co.task_id}: cohort {co.dataset}, {co.model}, level {co.level}, cutoff "
              f"{co.cutoff if co.cutoff is not None else 'n/a'}, {len(ctv)} samples.",
-             f"    FMs ({len(co.fm_order)}): {', '.join(co.fm_order)}; AUROC on this cohort: {fm}.",
+             f"    Outcome classes (samples): {outcomes}.",
+             f"    FMs ({len(co.fm_order)}): {', '.join(co.fm_order)}; AUROC on this cohort: {fm}; "
+             f"single best FM: {co.single_best_fm}.",
+             f"    FM coverage (samples with a prediction): {coverage}.",
              f"    Reference ensemble AUROC: {base}.",
              "    Per-cancer floors (best single FM; binding at 30+ samples):"]
     for c in sorted(set(ctv)):
@@ -67,9 +65,7 @@ Use cancer_types to treat cancers differently where the per-cancer floors call f
 explicitly so a missing FM does not corrupt a slide's prediction."""
 
 
-def render(task_id: str, out_dir: Path, hold=None) -> dict:
-    """Inputs for one Stage 1 run of TCGA task `task_id` on its training cohort without fold `hold`
-    (None: all folds; locked design, data/cohorts.py)."""
+def render(task_id: str, out_dir: Path, hold=None, seed: int = 0) -> dict:
     out = check_out_dir(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     co = scoring.cohort(task_id, hold)
@@ -79,9 +75,12 @@ def render(task_id: str, out_dir: Path, hold=None) -> dict:
     (out / "initial_program.py").write_text(tmpl.replace("{{TASK_CONTEXT}}", task_context(co)))
     cfg = yaml.safe_load(TEMPLATE.read_text())
     cfg["prompt"]["system_message"] = system_message(co)
+    cfg["random_seed"] = int(seed)
+    cfg.setdefault("database", {})["random_seed"] = int(seed)
     lim = budget.stage1_limits(task_id, "full" if hold is None else f"h{int(hold)}")
-    cfg["max_iterations"] = lim["max_iterations"]      # the run's maximum; run.py runs the first min_iterations without stopping
+    cfg["max_iterations"] = lim["max_iterations"]
     (out / "config.yaml").write_text(yaml.dump(cfg, default_flow_style=False, sort_keys=False, allow_unicode=True))
     return {"initial_program": str(out / "initial_program.py"), "config": str(out / "config.yaml"),
             "min_iterations": lim["min_iterations"], "max_iterations": lim["max_iterations"], "serves": lim["serves"],
+            "early_stopping_patience": int(cfg["early_stopping_patience"]), "seed": int(seed),
             "model": [m["name"] for m in cfg["llm"]["models"]]}

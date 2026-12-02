@@ -533,8 +533,7 @@ METASIGHT/
 │   └── inference.py               # Standalone inference
 ├── agentic_evolutionary_optimization_framework_implementation/   # Two-stage agentic ensemble search
 │   ├── two_stage_impl/            # Stage 1 (OpenEvolve), Stage 2 (model-guided refinement), selection
-│   ├── selected_programs/         # Ensemble programs finalized on the TCGA development cohort
-│   └── vendor/                    # Cohort builder, reference ensembles and metrics
+│   └── selected_programs/         # Ensemble programs finalized on the TCGA development cohort
 ├── comparison_methods/            # Comparator ensembles: stacking, random and evolutionary search
 ├── requirements.txt
 ├── environment.yml                # Frozen conda environment

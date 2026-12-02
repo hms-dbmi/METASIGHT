@@ -1,16 +1,3 @@
-"""Connection test: one short request per model, through the same client code each stage uses.
-
-    Stage 1  the client a Stage 1 run builds: the Stage 1 template loaded by OpenEvolve's Config, the model name
-             swapped in, and OpenEvolve's client factory with this package's init_client (stage1/llm_compat.py), so
-             the request has exactly the parameters a Stage 1 run sends for that model name.
-    Stage 2  this package's providers (llm_openai.OpenAIModel, llm_anthropic.ClaudeModel), asked to return
-             {"proposals": []}, which is then parsed as a Stage 2 reply would be.
-
-Each request asks for a one-word or empty answer, so it costs a few hundred tokens at most. Keys come from
-OPENAI_API_KEY and from METASIGHT2S_ANTHROPIC_API_KEY (or ANTHROPIC_API_KEY; see stage2/llm_anthropic.py) and are
-never printed or written. Runs only with --allow-api and
-METASIGHT2S_ALLOW_API=1, like every other API call in the package.
-"""
 from __future__ import annotations
 
 import asyncio

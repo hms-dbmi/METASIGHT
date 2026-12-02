@@ -1,20 +1,3 @@
-"""The program space of the two searches, and the operators that draw, change and combine programs.
-
-A candidate is a genome: {"base": node tree, "calib": "none" | "global" | "pc"}. Building it (`Space.build_spec`)
-fits its learner nodes and its calibration on the search's training cohort and gives a SPEC that
-search/interp.py computes. The node types are those of the interpreter:
-
-    sim, logitmean, rankmean / rankmean3, wmean / wmean3, bestfm, blend    combinations without fitted numbers
-    car                                  wmean with the Caruana weights of the training cohort
-    fit: lr, poly, rff / lr3, poly3, rff3    learners fitted on the rows where the node sits
-    routed                               one node per cancer type
-    mix                                  weighted mean of two nodes
-    protect                              listed cancer types use their best single FM
-
-A learner is offered only where its rows allow it: logistic regression with both classes and at least 12 rows
-(Model_2: 18), the polynomial and random-feature learners with at least 40 rows, the random-feature learners and the
-Model_2 polynomial only over the whole cohort.
-"""
 from __future__ import annotations
 
 import copy
@@ -33,8 +16,6 @@ RFF_CFGS = [(128, 0.5), (128, 1.0), (256, 1.0)]
 
 
 class Space:
-    """What a candidate needs: the training cohort, its FM stack, which nodes are allowed where, and a cache of the
-    fitted nodes (a fit depends only on the cohort, the rows, the learner and its configuration)."""
 
     def __init__(self, co):
         self.co = co
@@ -69,7 +50,6 @@ class Space:
                         and best_fm.get(c) in self.fo}
         self.cache = {}
 
-    # rows in scope (None: the whole cohort; otherwise one cancer type)
     def _rows(self, scope):
         return slice(None) if scope is None else self.mask[scope]
 
@@ -106,7 +86,6 @@ class Space:
         self.cache[key] = node
         return node
 
-    # --------------------------------------------------------------- drawing programs
     def simple_types(self, scope):
         n, nc = self.n_rows(scope), self.n_classes(scope)
         if self.m1:
@@ -174,9 +153,7 @@ class Space:
         c = self.calib_choices()
         return {"base": self.rand_node(rng), "calib": c[int(rng.integers(len(c)))]}
 
-    # --------------------------------------------------------------- building and scoring
     def materialize(self, node, scope=None):
-        """The node with every learner fitted on the rows where it sits; None when a fit is not possible."""
         t = node["t"]
         if t == "fit":
             return self.fit(node["k"], node.get("cfg"), scope)
@@ -199,7 +176,6 @@ class Space:
         return copy.deepcopy(node)
 
     def build_spec(self, g):
-        """The SPEC of genome `g`: fitted nodes, and the calibration fitted on the training cohort."""
         base = self.materialize(g["base"])
         if base is None:
             return None
@@ -216,7 +192,7 @@ class Space:
         else:
             spec["calib"], _renorm = F.calib_per_cancer(bb, self.y, self.ct, self.model)
         if not self.m1:
-            spec["renorm"] = False                     # a calibrated Model_2 program is not renormalized
+            spec["renorm"] = False
         return spec
 
     def score_spec(self, spec):
@@ -229,9 +205,7 @@ class Space:
         return scoring.obj_key(e)
 
 
-# ------------------------------------------------------------------ operators on genomes
 def _positions(g):
-    """(path, kind, scope) of every position that can be replaced. kind: root | mix_a | mix_b | cell."""
     out = [(("base",), "root", None)]
 
     def walk(node, path):
@@ -291,8 +265,6 @@ def _eligible(sp, node, scope):
 
 
 def repair(sp, g):
-    """Replace a node that is not allowed where it sits (for example a polynomial moved into a cancer type with too
-    few rows) with the mean, so that every genome can be built."""
     for path, kind, scope in _positions(g):
         node = _get(g, path)
         if kind in ("cell", "mix_b") and node["t"] in ("mix", "routed", "protect"):
@@ -303,8 +275,6 @@ def repair(sp, g):
 
 
 def mutate(sp, rng, g):
-    """Point mutation: change one parameter, replace one subtree, redraw one cancer type's node, or change the
-    calibration."""
     g = copy.deepcopy(g)
     ops = ["param", "subtree"] + (["calib"] if len(sp.calib_choices()) > 1 else []) + \
           (["cell"] if _routed_nodes(g) else [])
@@ -367,8 +337,6 @@ def mutate(sp, rng, g):
 
 
 def crossover(sp, rng, g1, g2):
-    """A child of g1 and g2: uniform crossover of the per-cancer nodes of two routed nodes, or a subtree of g2 put
-    into g1."""
     child = copy.deepcopy(g1)
     r1, r2 = _routed_nodes(child), _routed_nodes(g2)
     if r1 and r2 and rng.random() < 0.5:

@@ -1,16 +1,3 @@
-"""Offline checks, no network needed. The code in vendor/ (or METASIGHT2S_VENDOR) must be present: the data layer
-loads it on import, which test_api_off and test_splits reach.
-  * API calls stay off unless both --allow-api and METASIGHT2S_ALLOW_API=1 are given;
-  * nothing can be written in the input data, or elsewhere in the folder that holds the package;
-  * the budget plan uses exactly B2 slots for every task, with the call sizes stated, and Stage 1 plus Stage 2 never
-    exceeds a task's candidate budget; a Stage 1 run makes its first 100 iterations without early stopping;
-  * the Stage 1 export ranks and de-duplicates the programs of an OpenEvolve checkpoint (synthetic fixture);
-  * split names parse;
-  * Stage 1 sends gpt-6 model names with reasoning-model parameters, other names unchanged (no request is made);
-  * the Claude provider takes its key from METASIGHT2S_ANTHROPIC_API_KEY, defaults to Claude Opus 5.5 with the
-    refusal fallback on, and turns the fallback off for Claude Haiku models (no request is made).
-Run: .venv/bin/python tests/test_guards.py
-"""
 from __future__ import annotations
 
 import json
@@ -23,22 +10,22 @@ PKG = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PKG))
 os.environ.pop("METASIGHT2S_ALLOW_API", None)
 
-from metasight2s import paths  # noqa: E402
-from metasight2s.stage1 import export  # noqa: E402
-from metasight2s.stage2 import budget as B  # noqa: E402
-from metasight2s.stage2.llm import ApiDisabled, make_model, parse_proposals  # noqa: E402
+from metasight2s import paths
+from metasight2s.stage1 import export
+from metasight2s.stage2 import budget as B
+from metasight2s.stage2.llm import ApiDisabled, make_model, parse_proposals
 
 
 def test_api_off():
     for prov in ("openai", "anthropic"):
-        for allow in (False, True):                       # the flag alone is not enough
+        for allow in (False, True):
             try:
                 make_model({"provider": prov}, allow_api=allow)
             except ApiDisabled:
                 continue
             raise AssertionError(f"{prov} loaded with allow_api={allow} and no env switch")
     os.environ["METASIGHT2S_ALLOW_API"] = "1"
-    try:                                                  # the env switch alone is not enough either
+    try:
         make_model({"provider": "openai"}, allow_api=False)
         raise AssertionError("loaded without --allow-api")
     except ApiDisabled:
@@ -61,15 +48,22 @@ def test_api_off():
 
 
 def test_out_dir_guard():
-    for bad in (paths.REPO_ROOT / "other" / "x", paths.REPO_ROOT / "results" / "x", paths.REPO_ROOT,
-                paths.vendor_dir() / "x"):
-        try:
-            paths.check_out_dir(bad)
-            raise AssertionError(f"allowed {bad}")
-        except ValueError:
-            pass
-    paths.check_out_dir(paths.PKG_ROOT / "runs" / "x")
-    paths.check_out_dir(Path(tempfile.gettempdir()) / "m2s_x")
+    data = Path(tempfile.mkdtemp())
+    saved = os.environ.get("METASIGHT2S_DATA")
+    os.environ["METASIGHT2S_DATA"] = str(data)
+    try:
+        for bad in (data, data / "x", data / "M1_TCGA_slide" / "runs"):
+            try:
+                paths.check_out_dir(bad)
+                raise AssertionError(f"allowed {bad}")
+            except ValueError:
+                pass
+        paths.check_out_dir(paths.PKG_ROOT / "runs" / "x")
+        paths.check_out_dir(Path(tempfile.gettempdir()) / "m2s_x")
+    finally:
+        os.environ.pop("METASIGHT2S_DATA", None)
+        if saved is not None:
+            os.environ["METASIGHT2S_DATA"] = saved
 
 
 def test_budget():
@@ -83,15 +77,25 @@ def test_budget():
                 assert len(p["proposals_per_call"]) == p["llm_calls"]
                 assert max(p["proposals_per_call"]) <= bs and max(p["proposals_per_call"]) - min(p["proposals_per_call"]) <= 1
     from metasight2s.stage1 import run
+    n_searches = n_calls = 0
     for t in table:
         T = B.tcga_task(t)
         assert T in table and table[T]["dataset"] == "TCGA" and (T == t) == (table[t]["dataset"] == "TCGA")
-        for s in (["h0", "h1", "h2", "h3", "h4"] if T == t else ["full"]):
+        assert all(table[t][c] == table[T][c] for c in B.BUDGET_COLUMNS)
+        splits = B.searches(t, table)
+        assert splits == (list(B.SPLITS) if T == t else [])
+        n_searches += len(splits)
+        n_calls += len(splits) * B.plan(T, 3, 8, table)["llm_calls"]
+        for s in B.SPLITS:
             lim = B.stage1_limits(T, s, table)
-            assert lim["min_iterations"] == 100 and lim["max_iterations"] + int(table[t]["stage2_budget"]) <= int(table[t]["candidate_budget"])
-            ph = run.schedule(lim["min_iterations"], lim["max_iterations"])
-            assert ph[0] == {"iterations": 100, "early_stopping": False, "resume": False}
-            assert sum(x["iterations"] for x in ph) == lim["max_iterations"] and all(x["resume"] for x in ph[1:])
+            assert lim["min_iterations"] == 100
+            assert lim["max_iterations"] + int(table[T]["stage2_budget"]) == int(table[T]["candidate_budget"])
+            ph = run.schedule(lim["min_iterations"], lim["max_iterations"], 30)
+            assert ph[0] == {"iterations": 69, "early_stopping": False, "resume": False}
+            assert len(ph) == 2 and ph[1]["early_stopping"] and ph[1]["resume"]
+            assert sum(x["iterations"] for x in ph) == lim["max_iterations"]
+    assert (n_searches, n_calls) == (48, 96)
+    assert {(int(r["candidate_budget"]), int(r["stage1_max_iterations"])) for r in table.values()} == {(291, 271), (285, 265)}
     assert B.plan("M1_TCGA_slide", 3, 8, table)["proposals_per_call"] == [7, 7]
 
 
@@ -114,7 +118,7 @@ def test_export_fixture():
         (d.parent / "metadata.json").write_text(json.dumps({"last_iteration": it}))
         for i in range(n):
             score = [0.10, 0.30, 0.30, -1e9, 0.20][i]
-            code = "A" if i in (1, 2) else f"code{i}"      # programs 1 and 2 have identical code
+            code = "A" if i in (1, 2) else f"code{i}"
             (d / f"p{i}.json").write_text(json.dumps({"id": f"p{i}", "code": code, "iteration_found": i,
                                                       "metrics": {"combined_score": score, "strict_pass": 0.0}}))
     calls = [{"usage": {"prompt_tokens": 100 + i, "cached_tokens": 10, "completion_tokens": 20}} for i in range(33)]
@@ -140,8 +144,6 @@ def test_splits():
 
 
 def test_stage1_compat():
-    # gpt-6 names get OpenEvolve's reasoning-model request (max_completion_tokens, no temperature); other names go to
-    # OpenEvolve's client unchanged. The hook must survive the copy OpenEvolve hands its worker processes.
     import asyncio
     import pickle
     from dataclasses import asdict
@@ -169,8 +171,6 @@ def test_stage1_compat():
 
 
 def test_stage1_call_log():
-    # Every answered Stage 1 call is one line of <split folder>/calls.jsonl; OpenEvolve still gets its last_usage and
-    # the reply text. Nothing is written without METASIGHT2S_STAGE1_DIR (the connection test).
     import asyncio
     from types import SimpleNamespace as NS
     from openevolve.config import Config
@@ -203,8 +203,6 @@ def test_stage1_call_log():
 
 
 def test_stage1_end_checkpoint():
-    # OpenEvolve 0.4.0 checkpoints every 10 iterations and at the end only when the planned last iteration is a multiple
-    # of 10 (for example 195 calls, last checkpoint 190). run.evolve saves the end state when it is missing.
     import inspect
     import openevolve
     from metasight2s.stage1 import run
@@ -220,7 +218,7 @@ def test_stage1_end_checkpoint():
         async def run(self, iterations, checkpoint_path=None):
             start = int(checkpoint_path.rsplit("_", 1)[1]) if checkpoint_path else 0
             self.database.last_iteration = start + iterations
-            for it in range(10, start + iterations + 1, 10):            # OpenEvolve's interval checkpoints
+            for it in range(10, start + iterations + 1, 10):
                 (out / "checkpoints" / f"checkpoint_{it}").mkdir(parents=True, exist_ok=True)
             return None
 
@@ -233,7 +231,7 @@ def test_stage1_end_checkpoint():
 
     openevolve.OpenEvolve = Stub
     try:
-        assert run.evolve("p.py", None, out, 100)[1] is False and saved == []          # 100: OpenEvolve saved it
+        assert run.evolve("p.py", None, out, 100)[1] is False and saved == []
         assert run.evolve("p.py", None, out, 95, str(run.last_checkpoint(out)))[1] is True and saved == [195]
         assert run.last_checkpoint(out).name == "checkpoint_195"
     finally:
@@ -241,8 +239,6 @@ def test_stage1_end_checkpoint():
 
 
 def test_anthropic_provider():
-    # Some environments do not pass ANTHROPIC_API_KEY on, so the Claude provider also reads
-    # METASIGHT2S_ANTHROPIC_API_KEY. Building a client sends nothing.
     from metasight2s.stage2 import llm_anthropic
     saved = {k: os.environ.pop(k, None) for k in (llm_anthropic.KEY_ENV, "ANTHROPIC_API_KEY")}
     try:
@@ -250,7 +246,8 @@ def test_anthropic_provider():
         os.environ[llm_anthropic.KEY_ENV] = "offline-test"
         assert llm_anthropic.has_key()
         m = llm_anthropic.ClaudeModel()
-        assert m.client.api_key == "offline-test" and m.model == "claude-opus-5-5" and m.fallbacks is True
+        assert m.client.api_key == "offline-test" and m.model == "claude-opus-5-5" and m.fallbacks is False
+        assert llm_anthropic.ClaudeModel(fallbacks=True).fallbacks is True
         assert llm_anthropic.ClaudeModel(model="claude-haiku-5-5", fallbacks=True).fallbacks is False
     finally:
         for k, v in saved.items():

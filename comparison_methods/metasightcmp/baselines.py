@@ -1,17 +1,3 @@
-"""The three baselines: single best foundation model (FM), standard ensemble, validation-weighted ensemble.
-
-- `single_best_fm`: the FM with the highest task AUROC on the TCGA training data. A row that this FM does not cover
-  gets the standard ensemble's prediction.
-- `standard_ensemble`: the mean of the FM probabilities of each row, over the FMs that cover it. It has no parameters.
-- `validation_weighted_ensemble`: a weighted mean of the FMs with the weights of Caruana greedy ensemble selection
-  (Caruana et al. 2004; 100 iterations, selection by AUROC), renormalized per row over the FMs that cover it.
-
-What is chosen on outcomes (the best FM, the weights) is chosen on TCGA training data only: for a TCGA task, fold k
-is predicted with the choice made on the other four folds; an external task uses the choice made on the full TCGA
-cohort of the same model, level and cutoff.
-
-`predict(task_id)` returns one prediction per cohort row for each baseline.
-"""
 from __future__ import annotations
 
 from typing import Dict, Tuple
@@ -24,12 +10,10 @@ METHODS = ("single_best_fm", "standard_ensemble", "validation_weighted_ensemble"
 
 
 def standard_ensemble(P: np.ndarray) -> np.ndarray:
-    """Mean over the FMs that cover each row. P: (K, N) or (K, N, 3)."""
     return np.nanmean(P, axis=0)
 
 
 def weighted_ensemble(P: np.ndarray, fm_order, fit) -> np.ndarray:
-    """Weighted mean with the weights of `fit` (fm_order, weights), renormalized per row over the covering FMs."""
     wm = dict(zip(list(fit.fm_order), np.asarray(fit.weights, float)))
     w = np.array([float(wm.get(f, 0.0)) for f in fm_order])
     w = w / w.sum() if w.sum() > 0 else np.full(len(fm_order), 1.0 / len(fm_order))
@@ -44,7 +28,6 @@ def weighted_ensemble(P: np.ndarray, fm_order, fit) -> np.ndarray:
 
 
 def single_fm(P: np.ndarray, i: int) -> np.ndarray:
-    """FM i, with the standard ensemble where FM i does not cover a row."""
     sim = standard_ensemble(P)
     p = np.array(P[i], float)
     if P.ndim == 2:
@@ -55,8 +38,6 @@ def single_fm(P: np.ndarray, i: int) -> np.ndarray:
 
 
 def predict(task_id: str) -> Tuple[Dict[str, np.ndarray], dict]:
-    """Row predictions of the three baselines on the task's cohort (cohort order), and what was chosen on the
-    training data: {split: {"single_best_fm": name, "weights": {FM: weight}}}."""
     co = C.build_cohort(task_id)
     if not co.viable:
         raise ValueError(f"{task_id}: {co.reason}")

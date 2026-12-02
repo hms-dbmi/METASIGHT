@@ -1,8 +1,3 @@
-"""Scoring and selection for Stage 2: the vendored evaluator and one selection rule, `obj_key`, for every task.
-
-`cohort`, `_margins`, `evaluate` (which also returns the per-cancer rows that hold a floor, for the Stage 2 prompt),
-`build_context` and `obj_key`.
-"""
 from __future__ import annotations
 
 import contextlib
@@ -11,22 +6,34 @@ from typing import Dict
 import numpy as np
 
 from metasight2s.data import cohorts as C
-from metasight2s.data import collab_eval as ce
+from metasight2s.data import cohort_builder as cb
+from metasight2s.data import metrics as M
 
 
 def cohort(task_id: str, hold=None):
-    """The evaluation cohort of a task (hold=None), or a TCGA training cohort without fold `hold`."""
     return C.build_cohort(task_id, hold)
 
 
 def stack(co):
-    """The FM stack in the blend contract's shape: Model_1 (K,N), Model_2 (K,N,3)."""
     arr = np.asarray(co.arr, float)
     return arr[:, :, 0] if co.model == "Model_1" else arr
 
 
+def outcome_counts(co) -> dict:
+    y = np.asarray(co.y).astype(int)
+    if co.model == "Model_1":
+        return {"metastatic": int((y == 1).sum()), "non_metastatic": int((y == 0).sum())}
+    return {"stable": int((y == 0).sum()), "locoregional": int((y == 1).sum()), "distant": int((y == 2).sum())}
+
+
+def fm_coverage(co) -> dict:
+    P = np.isfinite(stack(co))
+    if P.ndim == 3:
+        P = P.all(axis=2)
+    return {fm: int(P[i].sum()) for i, fm in enumerate(co.fm_order)}
+
+
 def build_context(co) -> dict:
-    """The informational hints passed to a blend (as the Stage 1 evaluator builds them). Not labels."""
     return {
         "model": co.model, "dataset": co.dataset, "level": co.level,
         "cutoff": co.cutoff, "fm_order": list(co.fm_order),
@@ -42,13 +49,12 @@ def build_context(co) -> dict:
 
 @contextlib.contextmanager
 def bootstrap_size(n: int):
-    """Candidates are scored with 100 bootstrap resamples; the selected program is re-scored with 1,000."""
-    old = getattr(ce.bw, "N_BOOTSTRAP", 1000)
-    ce.bw.N_BOOTSTRAP = int(n)
+    old = M.N_BOOTSTRAP
+    M.N_BOOTSTRAP = int(n)
     try:
         yield
     finally:
-        ce.bw.N_BOOTSTRAP = old
+        M.N_BOOTSTRAP = old
 
 
 def _margins(co, ev_auroc, ev_std, ev_brier):
@@ -69,9 +75,7 @@ def _margins(co, ev_auroc, ev_std, ev_brier):
 
 
 def evaluate(co, blended, n_min: float = 30.0) -> dict:
-    """Official-parity evaluation of a blend: pooled AUROC, across-fold std, Brier, margins over the three
-    baselines, the per-cancer floor deficit, and the per-cancer rows that hold a floor."""
-    m, pc = ce.score_blend_with_per_cancer(blended, co)
+    m, pc = cb.score_blend_with_per_cancer(blended, co)
     auc_col = "auroc" if co.model == "Model_1" else "auroc_macro"
     ev_auroc = m.get("auroc_macro"); ev_std = m.get("auroc_std"); ev_brier = m.get("brier_macro")
     if ev_auroc is None or (isinstance(ev_auroc, float) and np.isnan(ev_auroc)):
@@ -98,9 +102,7 @@ def evaluate(co, blended, n_min: float = 30.0) -> dict:
 
 
 def obj_key(r: dict):
-    """Selection rule (search.obj_key): strict pass, then zero floor deficit, then the smallest margin, then their sum."""
     if not r.get("ok"):
         return (-1, -1, -1e9, -1e9)
     return (int(r["strict"]), int(r["pc_deficit"] == 0.0),
             min(r["m_auroc"], r["m_std"], r["m_brier"]), r["m_auroc"] + r["m_std"] + r["m_brier"])
-

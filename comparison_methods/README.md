@@ -78,10 +78,12 @@ and its calibration are fitted on the training cohort.
 - `evolutionary_search`: population 20 (the standard ensemble and 19 random programs), 20 children per generation,
   tournament size 3, crossover probability 0.6, mutation probability 0.8, the best 20 of parents and children kept.
 
-The candidate budget per task is in `config/search_budget.csv` (207 to 291 candidate programs per search; it is the
-`candidate_budget` of the METASIGHT two-stage search, the most candidates one of its searches evaluates for the
-task). A TCGA task is searched five times (one per held-out fold) and an external task once (on the full TCGA
-cohort), each with the task's budget.
+The candidate budget is in `config/search_budget.csv`: 291 candidate programs per search for metastasis status and
+285 for trajectory, the `candidate_budget` of the METASIGHT two-stage search (the most candidates one of its searches
+evaluates). A TCGA task is searched six times, each time with this budget: once per held-out fold, and once on the
+full TCGA cohort. The program of the full-cohort search is applied unchanged to every external cohort with the same
+model, level and cutoff, so an external task has no search of its own and its row in the file repeats the TCGA
+task's budget.
 
 **Seeds.** The stacking methods and the searches take a seed (`--seeds`, default 0 to 4). For a stacking method the
 seed sets the draw of configurations, the inner folds and the model's random state. Each search has its own random
@@ -159,14 +161,17 @@ Running time with the full budgets on the 36 METASIGHT tasks, 4 cores: the basel
 - A task's score is the AUROC pooled over all patients of the task (all cancer types and, for TCGA, all validation
   folds), on one prediction per patient. The Brier score is pooled the same way. Three-class tasks: mean of the
   one-vs-rest AUROCs (and Brier scores) of the classes present.
+- Every AUROC and Brier score has a 95% confidence interval from patient-level bootstrap resampling (2,000
+  resamples, percentiles).
 - A task enters the comparison when its smallest outcome class has at least 5 patients.
-- A method run with several seeds is reported at the seed most favorable to the method (the smallest difference in
-  AUROC between the reference and the method). Seeds are never pooled.
-- AUROC: two-sided paired DeLong test, with the 95% confidence interval of the difference. Three-class tasks: the
-  DeLong structural components are averaged over the one-vs-rest classes, so the variance of the macro AUROC
-  difference includes the covariance between classes.
-- Brier score: two-sided paired permutation test, 10,000 permutations (the two predictions of each patient swapped at
-  random).
+- A method run with several seeds is reported at seed 0, the primary run (`--seed`; `--seed best` reports the seed
+  most favorable to the method instead). `per_task_all_seeds.csv` has every seed. Seeds are never pooled.
+- AUROC, metastasis status tasks: two-sided paired DeLong test, with the 95% confidence interval of the difference.
+- AUROC, trajectory tasks: two-sided paired patient-level permutation test (10,000 permutations; the two predictions
+  of each patient swapped at random and the difference of the macro AUROCs recomputed). The 95% confidence interval
+  of the difference is the bootstrap one.
+- Brier score, all tasks: two-sided paired patient-level bootstrap test (both methods scored on the same resamples),
+  with the 95% confidence interval of the difference.
 - Benjamini-Hochberg across tasks within each method.
 - Differences are the reference minus the method.
 

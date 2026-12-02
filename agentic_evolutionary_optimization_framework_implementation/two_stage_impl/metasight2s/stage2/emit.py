@@ -1,9 +1,3 @@
-"""Write the selected Stage 2 candidate as a self-contained, label-free numpy program.
-
-The program holds the package interpreter verbatim, the selected SPEC and, when the SPEC uses a Stage 1
-candidate, that candidate's source; it reproduces the blend scored during Stage 2 exactly (checked in
-refine.verify).
-"""
 from __future__ import annotations
 
 import json

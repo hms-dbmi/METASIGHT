@@ -1,15 +1,3 @@
-"""The patient as the unit of analysis.
-
-A cohort row is a slide (or a case). A patient can have several rows. Every method is scored on one prediction per
-patient:
-
-- the baselines and the two searches predict rows; a patient's prediction is the mean of the predictions of that
-  patient's rows (`to_patients`);
-- the stacking methods are fitted on patients: the foundation-model (FM) probabilities are averaged within each
-  patient first (`patient_stack`), in the training cohort and in the cohort that is predicted.
-
-A cohort without patient identifiers has one row per patient, and its rows are used as they are.
-"""
 from __future__ import annotations
 
 from typing import Optional, Tuple
@@ -19,12 +7,10 @@ import pandas as pd
 
 
 def has_patients(co) -> bool:
-    """True when the cohort names a patient for each row."""
     return co.patient_ids is not None
 
 
 def patient_index(co) -> Tuple[np.ndarray, np.ndarray]:
-    """(patients, loc): the patients in order of first appearance, and each row's position in that list."""
     pid = np.asarray([str(x) for x in co.patient_ids])
     keys = pd.unique(pid)
     pos = {k: i for i, k in enumerate(keys)}
@@ -32,8 +18,6 @@ def patient_index(co) -> Tuple[np.ndarray, np.ndarray]:
 
 
 def to_patients(co, rows: np.ndarray) -> np.ndarray:
-    """Row predictions (cohort order) averaged within each patient; a patient with a row that has no prediction has
-    none. Without patient identifiers the rows are returned unchanged."""
     b = np.asarray(rows, float)
     if not has_patients(co):
         return b
@@ -49,8 +33,6 @@ def to_patients(co, rows: np.ndarray) -> np.ndarray:
 
 
 def patient_labels(co):
-    """(ids, y, cancer_types, folds, n_rows) per patient, or per row for a cohort without patient identifiers.
-    `folds` is None when the cohort has no folds."""
     t = co.cohort_template.drop_duplicates(co.id_col).set_index(co.id_col).reindex(co.cohort_ids).reset_index()
     if not has_patients(co):
         ids = np.asarray([str(x) for x in co.cohort_ids])
@@ -70,9 +52,7 @@ def patient_labels(co):
 
 
 def patient_stack(co) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
-    """(arr, y, folds) with one unit per patient: each FM's probabilities averaged over the patient's rows that the
-    FM covers (NaN when it covers none). Without patient identifiers, the cohort's rows."""
-    arr = np.asarray(co.arr, dtype=float)                      # (K, N, C)
+    arr = np.asarray(co.arr, dtype=float)
     if not has_patients(co):
         folds = None
         if co.fold_map is not None:

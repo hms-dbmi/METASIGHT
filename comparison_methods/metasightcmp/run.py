@@ -1,31 +1,9 @@
-"""Run the comparison methods and write their prediction files.
-
-    python -m metasightcmp.run --methods baselines
-    python -m metasightcmp.run --methods search --seeds 0,1,2,3,4 --workers 4
-    python -m metasightcmp.run --methods stacking --seeds 0,1,2,3,4
-    python -m metasightcmp.run --methods ridge,random_search --tasks M1_TCGA_slide --seeds 0
-
---methods  names or groups, comma-separated:
-             baselines  single_best_fm, standard_ensemble, validation_weighted_ensemble
-             stacking   ridge, elasticnet, logistic, gbm, nnls, bma
-             search     random_search, evolutionary_search
-             all        every method
---tasks    task ids (default: every task in tasks.csv)
---seeds    seeds of the stacking methods and the searches (default 0,1,2,3,4)
---budget   stacking: configurations per method and training set (default 300)
---search-budget  candidates per search, for every task; default: the task's value in config/search_budget.csv
---data, --out    input data folder and output folder (default: METASIGHTCMP_DATA, METASIGHTCMP_RUNS)
---workers  processes for the searches (one training split each); the stacking methods use METASIGHTCMP_JOBS
-           processes for their inner selection (default: all cores)
-
-A finished prediction file or search record is not computed again, so an interrupted run continues where it stopped.
-"""
 from __future__ import annotations
 
 import os
 
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
-    os.environ.setdefault(_v, "1")          # one BLAS thread per process: the parallelism is across processes
+    os.environ.setdefault(_v, "1")
 
 import argparse
 import json
@@ -63,7 +41,6 @@ def search_budget(task_id: str, override=None) -> int:
 
 
 class _FoldCheckpoint:
-    """Fold predictions of one stacking fit, kept so that an interrupted TCGA task continues at the next fold."""
 
     def __init__(self, folder: Path, stem: str):
         self.folder, self.stem = folder, stem
@@ -139,12 +116,16 @@ def run_search(tasks, methods, seeds, budget_override, workers, out: Path):
     from metasightcmp.data import cohorts as C
     from metasightcmp.search import run as SR
     rec_dir = out / "search"
-    jobs = []
+    jobs, planned = [], set()
     for t in tasks:
-        b = search_budget(t, budget_override)
+        T = C.tcga_match(t)
+        b = search_budget(T, budget_override)
         for h in C.splits_for(t):
-            if not all(SR.record_path(rec_dir, t, h, m, s).exists() for m in methods for s in seeds):
-                jobs.append((t, h, methods, seeds, b, str(rec_dir)))
+            if (T, h) in planned:
+                continue
+            planned.add((T, h))
+            if not all(SR.record_path(rec_dir, T, h, m, s).exists() for m in methods for s in seeds):
+                jobs.append((T, h, methods, seeds, b, str(rec_dir)))
     if jobs:
         print(f"search     {len(jobs)} training splits to search", flush=True)
         if workers > 1 and len(jobs) > 1:

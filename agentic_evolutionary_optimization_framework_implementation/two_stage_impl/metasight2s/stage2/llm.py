@@ -1,13 +1,3 @@
-"""The model that writes Stage 2 proposals, behind one interface.
-
-    mock       offline, no network: draws valid (and, at a set rate, invalid) proposals at random from the
-               proposal language. For testing the pipeline only; its output is not a search result.
-    openai     GPT through the `openai` SDK (llm_openai.py).
-    anthropic  Claude through the `anthropic` SDK (llm_anthropic.py).
-
-API calls are off by default. A real provider loads only when the caller passes allow_api=True (the
-`--allow-api` flag) AND the environment sets METASIGHT2S_ALLOW_API=1; otherwise make_model raises.
-"""
 from __future__ import annotations
 
 import json
@@ -58,7 +48,6 @@ def make_model(cfg: dict, allow_api: bool = False):
 
 
 def parse_proposals(text: str) -> List[dict]:
-    """The proposals in a reply: the first JSON object in the text, key 'proposals'. Raises ValueError."""
     t = text.strip()
     fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", t, re.S)
     if fence:
@@ -74,7 +63,6 @@ def parse_proposals(text: str) -> List[dict]:
 
 
 class MockModel:
-    """Offline stand-in for the model. Seeded; used to test the Stage 2 loop end to end without any API."""
     name = "mock"
 
     def __init__(self, seed: int = 0, invalid_rate: float = 0.05):

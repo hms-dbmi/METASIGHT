@@ -1,26 +1,3 @@
-"""Task cohorts from the input data folder: the aligned foundation-model (FM) stack, labels, cancer types and folds,
-the three reference ensembles, per-cancer floors and the metrics of any blend. Input layout: DATA_FORMAT.md.
-
-TCGA task (`build_task_cohort(task, hold)`)
-  Rows are those of <task>/cohort.csv, without fold `hold` when one is given. Each FM's cross-validated predictions
-  are aligned to these rows by row_id (patient_id|slide_id); an FM whose row_ids match fewer than half of the rows is
-  aligned by patient instead (its mean per patient, given to every row of that patient).
-External task
-  Rows are the union of the ids the FM files cover (slide_id for Model_1, case_id for Model_2), with the label and
-  cancer type from the FM files; FM predictions are averaged per id.
-
-Reference ensembles, computed on the cohort's rows:
-  single_best   the FM with the highest task AUROC
-  ENSEMBLE_Sim  coverage-aware mean of the FMs (each row averaged over the FMs that cover it)
-  ENSEMBLE_Val  Caruana greedy ensemble selection (CARUANA_ITERS iterations), weights fitted on TCGA rows only:
-                for a TCGA cohort, fold k is predicted with weights fitted on its other folds; an external cohort
-                uses the weights fitted on all rows of the matching TCGA cohort (same model, level and cutoff;
-                without fold `hold` when the TCGA cohort is a training cohort).
-Per-cancer floor: the highest single-FM AUROC within each cancer type of the cohort, and the FM that reaches it.
-
-Patients: `patient_ids` gives the patient of each row (TCGA: cohort.csv; external: the optional `patient_id` column of
-the FM files), or None when every row of an external cohort is its own patient.
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -44,8 +21,6 @@ def _prob_cols(model: str) -> List[str]:
 
 
 def task_id_col(dataset: str, model: str) -> str:
-    """Row id per task type: row_id (patient_id|slide_id) for TCGA, slide_id for an external Model_1 task, case_id
-    for an external Model_2 task."""
     if dataset == "TCGA":
         return "row_id"
     if model == "Model_1":
@@ -56,10 +31,10 @@ def task_id_col(dataset: str, model: str) -> str:
 @dataclass
 class TcgaFit:
     fm_order: List[str]
-    weights: np.ndarray       # Caruana weights in fm_order
-    arr: np.ndarray           # (K, N_tcga, C) aligned TCGA stack
-    y: np.ndarray             # (N_tcga,)
-    cancer_types: np.ndarray  # (N_tcga,)
+    weights: np.ndarray
+    arr: np.ndarray
+    y: np.ndarray
+    cancer_types: np.ndarray
 
 
 @dataclass
@@ -72,30 +47,27 @@ class TaskCohort:
     id_col: str
     fm_order: List[str]
     cohort_ids: List
-    arr: np.ndarray                      # (K, N, C) aligned FM stack, NaN where an FM does not cover a row
-    y: np.ndarray                        # (N,)
-    cancer_types: np.ndarray             # (N,)
+    arr: np.ndarray
+    y: np.ndarray
+    cancer_types: np.ndarray
     cohort_template: pd.DataFrame
-    fold_map: Optional[pd.DataFrame]     # id_col -> fold_id (None without folds)
-    baselines: Dict[str, dict]           # {"single_best", "ENSEMBLE_Sim", "ENSEMBLE_Val"} -> metrics
+    fold_map: Optional[pd.DataFrame]
+    baselines: Dict[str, dict]
     single_best_fm: Optional[str]
-    per_cancer_floor: Dict[str, float]   # cancer -> highest single-FM AUROC on this cohort
-    tcga: Optional[TcgaFit]              # the TCGA fit that gives the Caruana weights
+    per_cancer_floor: Dict[str, float]
+    tcga: Optional[TcgaFit]
     viable: bool
     reason: str = ""
     fm_metrics: Dict[str, dict] = field(default_factory=dict)
-    per_cancer_best_fm: Dict[str, str] = field(default_factory=dict)  # cancer -> FM that reaches the floor
-    per_cancer_sim: Dict[str, float] = field(default_factory=dict)    # cancer -> ENSEMBLE_Sim AUROC
-    per_cancer_val: Dict[str, float] = field(default_factory=dict)    # cancer -> ENSEMBLE_Val AUROC
-    per_cancer_floor_brier: Dict[str, float] = field(default_factory=dict)  # Brier of the floor's FM
+    per_cancer_best_fm: Dict[str, str] = field(default_factory=dict)
+    per_cancer_sim: Dict[str, float] = field(default_factory=dict)
+    per_cancer_val: Dict[str, float] = field(default_factory=dict)
+    per_cancer_floor_brier: Dict[str, float] = field(default_factory=dict)
     per_cancer_sim_brier: Dict[str, float] = field(default_factory=dict)
     per_cancer_val_brier: Dict[str, float] = field(default_factory=dict)
-    patient_ids: Optional[np.ndarray] = None  # patient of each row, in cohort_ids order (None: one row per patient)
+    patient_ids: Optional[np.ndarray] = None
 
 
-# --------------------------------------------------------------------------- #
-# Loading and alignment
-# --------------------------------------------------------------------------- #
 def _task_dir(task_id: str) -> Path:
     return data_dir() / task_id
 
@@ -112,7 +84,6 @@ def load_fm(task_id: str, fm: str) -> Optional[pd.DataFrame]:
 
 
 def load_tcga_cohort(task_id: str, hold: Optional[int] = None) -> Optional[pd.DataFrame]:
-    """<task>/cohort.csv, one row per row_id, without fold `hold` when given."""
     f = _task_dir(task_id) / "cohort.csv"
     if not f.exists():
         return None
@@ -127,7 +98,6 @@ def load_tcga_cohort(task_id: str, hold: Optional[int] = None) -> Optional[pd.Da
 
 
 def _add_row_id(df: pd.DataFrame) -> pd.DataFrame:
-    """Add row_id = patient_id|slide_id to a TCGA table that has none."""
     if "row_id" in df.columns:
         return df
     if "patient_id" in df.columns and "slide_id" in df.columns:
@@ -139,15 +109,12 @@ def _add_row_id(df: pd.DataFrame) -> pd.DataFrame:
 
 def _expand_fm_to_cohort(fm_df: pd.DataFrame, cohort_template: pd.DataFrame,
                          model: str, min_row_overlap: float = 0.5) -> pd.DataFrame:
-    """Align an FM's TCGA predictions to the cohort rows: by row_id when at least `min_row_overlap` of the FM's
-    row_ids are cohort rows; otherwise by patient (the FM's mean per patient, given to each of that patient's rows),
-    for an FM whose slide ids follow another scheme."""
     fm_df = _add_row_id(fm_df)
     if model == "Model_1":
         prob_cols = ["pred_prob_metastasis"]
     else:
         prob_cols = ["pred_prob_class0", "pred_prob_class1", "pred_prob_class2"]
-    fm_df_unique = fm_df.groupby("row_id", as_index=False)[prob_cols].mean()   # one row per row_id
+    fm_df_unique = fm_df.groupby("row_id", as_index=False)[prob_cols].mean()
     overlap_row = fm_df_unique["row_id"].isin(cohort_template["row_id"]).mean()
     if overlap_row >= min_row_overlap:
         idx = fm_df_unique.set_index("row_id")
@@ -165,7 +132,6 @@ def _expand_fm_to_cohort(fm_df: pd.DataFrame, cohort_template: pd.DataFrame,
 
 
 def _agg_to_id(df: pd.DataFrame, id_col: str, model: str) -> pd.DataFrame:
-    """One row per id: mean of the probabilities; label, cancer type and fold from the first row."""
     if id_col == "row_id" and "row_id" not in df.columns:
         df = _add_row_id(df)
     if id_col not in df.columns:
@@ -192,11 +158,7 @@ def _agg_to_id(df: pd.DataFrame, id_col: str, model: str) -> pd.DataFrame:
     return out
 
 
-# --------------------------------------------------------------------------- #
-# Reference ensembles
-# --------------------------------------------------------------------------- #
 def _best_fm_by_aligned_auroc(fm_metric_map: Dict[str, dict]):
-    """(best FM, its AUROC) over the FM metrics on the cohort."""
     best_fm, best_auc = None, -1.0
     for fm, m in fm_metric_map.items():
         a = m.get("auroc_macro")
@@ -207,8 +169,6 @@ def _best_fm_by_aligned_auroc(fm_metric_map: Dict[str, dict]):
 
 def _build_sim(fm_aligned: Dict[str, pd.DataFrame], model: str, id_col: str,
                cohort_ids: List, cohort_template: pd.DataFrame) -> pd.DataFrame:
-    """ENSEMBLE_Sim: mean of the FM probabilities at each id over the FMs that cover it. Labels, cancer types and
-    folds come from the cohort rows."""
     fms = list(fm_aligned.keys())
     cols = _prob_cols(model)
     K = len(fms); N = len(cohort_ids); C = len(cols)
@@ -229,7 +189,6 @@ def _build_sim(fm_aligned: Dict[str, pd.DataFrame], model: str, id_col: str,
 
 def _prob_stack(fm_aligned: Dict[str, pd.DataFrame], fm_order: List[str],
                 model: str, id_col: str, ids: List) -> np.ndarray:
-    """(K, N, C) stack of FM probabilities on `ids`; NaN where an FM does not cover an id or is absent."""
     cols = _prob_cols(model)
     K, N, C = len(fm_order), len(ids), len(cols)
     arr = np.full((K, N, C), np.nan)
@@ -242,8 +201,6 @@ def _prob_stack(fm_aligned: Dict[str, pd.DataFrame], fm_order: List[str],
 
 
 def _blend_stack(arr: np.ndarray, w: np.ndarray) -> np.ndarray:
-    """Weighted mean of a (K, N, C) stack with weights w (K,), renormalized per row over the FMs that cover it;
-    NaN where no FM covers a row. Returns (N, C)."""
     K, N, C = arr.shape
     valid = ~np.isnan(arr[:, :, 0])
     wf = np.where(valid, w[:, None], 0.0)
@@ -261,7 +218,6 @@ def _blend_stack(arr: np.ndarray, w: np.ndarray) -> np.ndarray:
 
 
 def _score_weights(arr: np.ndarray, y: np.ndarray, w: np.ndarray, model: str) -> float:
-    """AUROC of the weighted blend on (arr, y)."""
     blended = _blend_stack(arr, w)
     if model == "Model_1":
         s = blended[:, 0]
@@ -284,9 +240,6 @@ def _onehot(K: int, k: int) -> np.ndarray:
 def _fit_caruana_weights(fm_aligned: Dict[str, pd.DataFrame], fm_order: List[str],
                          model: str, id_col: str, ids: List, y: np.ndarray,
                          n_iter: int = CARUANA_ITERS) -> np.ndarray:
-    """Caruana et al. (2004) greedy ensemble selection on (ids, y): start from the best single FM, then repeatedly
-    add, with replacement, the FM that most improves the blend's AUROC, until no addition improves it or n_iter
-    picks are made. Weights are the selection frequencies, in fm_order; uniform when no FM can be scored."""
     K = len(fm_order)
     if K == 0:
         return np.array([])
@@ -315,7 +268,6 @@ def _fit_caruana_weights(fm_aligned: Dict[str, pd.DataFrame], fm_order: List[str
 def _apply_weights(fm_aligned: Dict[str, pd.DataFrame], fm_order: List[str],
                    weights: np.ndarray, model: str, id_col: str,
                    cohort_ids: List, cohort_template: pd.DataFrame) -> pd.DataFrame:
-    """Weighted mean of the FMs on cohort_ids with fixed weights, renormalized per row over the FMs that cover it."""
     cols = _prob_cols(model)
     fms_in_task = [fm for fm in fm_order if fm in fm_aligned]
     K, N, C = len(fms_in_task), len(cohort_ids), len(cols)
@@ -352,9 +304,6 @@ def _apply_weights(fm_aligned: Dict[str, pd.DataFrame], fm_order: List[str],
     return out
 
 
-# --------------------------------------------------------------------------- #
-# Scoring a blend
-# --------------------------------------------------------------------------- #
 def _pc_map(pc, model, col=None) -> Dict[str, float]:
     if col is None:
         col = "auroc" if model == "Model_1" else "auroc_macro"
@@ -371,7 +320,6 @@ def _pc_brier_map(pc, model) -> Dict[str, float]:
 
 
 def _eval_df(dfp: pd.DataFrame, model: str, fold_map: Optional[pd.DataFrame], id_col: str):
-    """Metrics and per-cancer metrics of a prediction table, with the cohort's folds attached."""
     if fold_map is not None and ("fold_id" not in dfp.columns or dfp["fold_id"].dropna().empty):
         dfp = dfp.drop(columns=["fold_id"], errors="ignore").merge(fold_map, on=id_col, how="left")
     fa = M.fold_pooled_aurocs(dfp, model)
@@ -381,7 +329,6 @@ def _eval_df(dfp: pd.DataFrame, model: str, fold_map: Optional[pd.DataFrame], id
 
 
 def _df_from_blend(blended: np.ndarray, cohort: "TaskCohort") -> pd.DataFrame:
-    """Prediction table (cohort rows + probability columns) for a blend in cohort_ids order."""
     model, id_col = cohort.model, cohort.id_col
     cols = _prob_cols(model)
     out = cohort.cohort_template.set_index(id_col).reindex(cohort.cohort_ids).reset_index()
@@ -398,7 +345,6 @@ def _df_from_blend(blended: np.ndarray, cohort: "TaskCohort") -> pd.DataFrame:
 
 
 def score_blend(blended: np.ndarray, cohort: "TaskCohort") -> dict:
-    """Task metrics of a blend given in cohort_ids order."""
     dfp = _df_from_blend(blended, cohort)
     metrics, _pc = _eval_df(dfp, cohort.model, cohort.fold_map, cohort.id_col)
     return metrics
@@ -409,11 +355,8 @@ def score_blend_with_per_cancer(blended: np.ndarray, cohort: "TaskCohort"):
     return _eval_df(dfp, cohort.model, cohort.fold_map, cohort.id_col)
 
 
-# --------------------------------------------------------------------------- #
-# Cohorts
-# --------------------------------------------------------------------------- #
 def _stack_and_labels(fm_aligned, fm_order, model, id_col, cohort_ids, cohort_template):
-    arr = _prob_stack(fm_aligned, fm_order, model, id_col, cohort_ids)  # (K,N,C)
+    arr = _prob_stack(fm_aligned, fm_order, model, id_col, cohort_ids)
     tmpl = cohort_template.drop_duplicates(id_col).set_index(id_col).reindex(cohort_ids)
     y = tmpl["true_label"].values
     cancers = (tmpl["cancer_type"].values if "cancer_type" in tmpl.columns
@@ -422,8 +365,6 @@ def _stack_and_labels(fm_aligned, fm_order, model, id_col, cohort_ids, cohort_te
 
 
 def _per_cancer_floor(fm_aligned, model, fold_map, id_col) -> tuple:
-    """Per cancer type: the highest single-FM AUROC on this cohort, the FM that reaches it and its Brier; and each
-    FM's task metrics."""
     fm_metrics: Dict[str, dict] = {}
     per_cancer_best: Dict[str, float] = {}
     per_cancer_best_fm: Dict[str, str] = {}
@@ -446,7 +387,6 @@ def _per_cancer_floor(fm_aligned, model, fold_map, id_col) -> tuple:
 
 
 def _tcga_inputs(task_id: str, model: str, level: str, hold: Optional[int]):
-    """The TCGA rows (without fold `hold`), and each FM's predictions aligned to them."""
     fm_raw_full: Dict[str, pd.DataFrame] = {}
     for fm in fms_for(model, level):
         df = load_fm(task_id, fm)
@@ -469,7 +409,6 @@ def _tcga_inputs(task_id: str, model: str, level: str, hold: Optional[int]):
 
 
 def _tcga_fit(model: str, level: str, cutoff: Optional[int], hold: Optional[int] = None) -> Optional[TcgaFit]:
-    """Caruana weights fitted on all rows of the TCGA cohort of (model, level, cutoff), without fold `hold`."""
     key = (model, level, cutoff, hold)
     if key in _TCGA_CACHE:
         return _TCGA_CACHE[key]
@@ -493,7 +432,6 @@ def _tcga_fit(model: str, level: str, cutoff: Optional[int], hold: Optional[int]
 
 def _tcga_lofo_val(fm_aligned, fm_order, model, id_col, cohort_ids,
                    cohort_template, w_global) -> pd.DataFrame:
-    """ENSEMBLE_Val on a TCGA cohort: each fold predicted with weights fitted on the other folds."""
     tmpl = cohort_template.drop_duplicates(id_col).set_index(id_col)
     y_by_id = tmpl["true_label"]
     fold_by_id = tmpl["fold_id"] if "fold_id" in tmpl.columns else None
@@ -558,8 +496,6 @@ def _build_tcga_cohort(task, hold: Optional[int] = None) -> TaskCohort:
 
 
 def _external_patient_ids(fm_raw: Dict[str, pd.DataFrame], id_col: str, cohort_ids: List, task_id: str):
-    """Patient of each external row, from the FM files' optional `patient_id` column (the first FM file that lists
-    the row). None when no FM file has the column."""
     with_col = [d for d in fm_raw.values() if "patient_id" in d.columns]
     if not with_col:
         return None
@@ -649,7 +585,6 @@ def _unviable(task, id_col, reason) -> TaskCohort:
 
 
 def build_task_cohort(task, hold: Optional[int] = None) -> TaskCohort:
-    """The cohort of a task (hold=None), or a TCGA task's cohort without fold `hold`."""
     if task.dataset == "TCGA":
         return _build_tcga_cohort(task, hold)
     if hold is not None:
