@@ -547,7 +547,7 @@ METASIGHT/
 
 If you use METASIGHT in your research, please cite:
 
-Kao TW, Tsai PC, Su FY et al., Agentic AI-Powered Pathology Evaluation Reveals Morphologic Signatures of Metastatic Progression across Cancers (under review).
+Kao, TW., Tsai, PC., Su, FY. et al., Agentic AI-Powered Pathology Evaluation Reveals Morphologic Signatures of Metastatic Progression across Cancers (under review).
 
 
 
